@@ -1,0 +1,335 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Private user account profile isolated to the authenticated owner.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 256
+        },
+        "displayName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "photoURL": {
+          "type": "string",
+          "maxLength": 512
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["uid", "email", "displayName", "createdAt", "updatedAt"]
+    },
+    "Workflow": {
+      "title": "Workflow",
+      "description": "Deterministic DAG workflow graph owned by a single tenant.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "description": {
+          "type": "string",
+          "maxLength": 1000
+        },
+        "active": {
+          "type": "boolean"
+        },
+        "version": {
+          "type": "integer"
+        },
+        "tags": {
+          "type": "array",
+          "description": "Up to 10 tags classifying the workflow."
+        },
+        "nodes": {
+          "type": "array",
+          "description": "Up to 100 DAG workflow nodes."
+        },
+        "edges": {
+          "type": "array",
+          "description": "Up to 200 directed graph edges."
+        },
+        "settings": {
+          "type": "object",
+          "description": "Execution settings including timezone, executionTimeoutMs, saveExecutionData."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["id", "ownerId", "name", "description", "active", "version", "tags", "nodes", "edges", "settings", "createdAt", "updatedAt"]
+    },
+    "Credential": {
+      "title": "Credential",
+      "description": "AES-256-GCM server-encrypted credential metadata owned by a single user.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "type": {
+          "type": "string",
+          "enum": ["api_key", "bearer_token", "webhook_secret", "basic_auth", "smtp", "database", "oauth2", "custom_header"],
+          "maxLength": 32
+        },
+        "encryptedPayload": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 16384
+        },
+        "keyHint": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["id", "ownerId", "name", "type", "encryptedPayload", "keyHint", "createdAt", "updatedAt"]
+    },
+    "Execution": {
+      "title": "Execution",
+      "description": "Historical workflow run record with step-by-step node input/output logs.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "workflowId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "workflowName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "status": {
+          "type": "string",
+          "enum": ["running", "success", "error", "waiting_approval"],
+          "maxLength": 32
+        },
+        "triggerType": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "triggerPayload": {
+          "type": "object"
+        },
+        "startedAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "finishedAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "durationMs": {
+          "type": "number"
+        },
+        "nodeLogs": {
+          "type": "array",
+          "description": "Up to 150 node execution log records."
+        },
+        "error": {
+          "type": "string",
+          "maxLength": 2000
+        }
+      },
+      "required": ["id", "ownerId", "workflowId", "workflowName", "status", "triggerType", "triggerPayload", "startedAt", "durationMs", "nodeLogs"]
+    },
+    "McpEndpoint": {
+      "title": "McpEndpoint",
+      "description": "Registered MCP Server endpoint exposing workflow nodes as callable MCP tools.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "workflowId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "description": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "active": {
+          "type": "boolean"
+        },
+        "apiKeyHash": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "keyPrefix": {
+          "type": "string",
+          "maxLength": 24
+        },
+        "tools": {
+          "type": "array",
+          "description": "Up to 30 exposed MCP tool definitions."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["id", "ownerId", "workflowId", "name", "description", "active", "apiKeyHash", "keyPrefix", "tools", "createdAt", "updatedAt"]
+    },
+    "VectorDocument": {
+      "title": "VectorDocument",
+      "description": "Embedded text chunk stored for semantic retrieval in Vector Store RAG nodes.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "namespace": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "content": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 12000
+        },
+        "metadata": {
+          "type": "object"
+        },
+        "embedding": {
+          "type": "array",
+          "description": "Embedding vector up to 3072 floats."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["id", "ownerId", "namespace", "content", "metadata", "embedding", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Owner-isolated user account profiles containing email and display metadata."
+    },
+    "/workflows/{workflowId}": {
+      "schema": { "$ref": "#/entities/Workflow" },
+      "description": "Multi-tenant DAG workflows strictly isolated by ownerId."
+    },
+    "/credentials/{credentialId}": {
+      "schema": { "$ref": "#/entities/Credential" },
+      "description": "AES-256-GCM server-encrypted credentials strictly isolated by ownerId."
+    },
+    "/executions/{executionId}": {
+      "schema": { "$ref": "#/entities/Execution" },
+      "description": "Workflow execution logs linked to an owner-verified workflowId."
+    },
+    "/mcpEndpoints/{serverId}": {
+      "schema": { "$ref": "#/entities/McpEndpoint" },
+      "description": "Registered MCP Server endpoints linked to an owner-verified workflowId."
+    },
+    "/vectorDocuments/{docId}": {
+      "schema": { "$ref": "#/entities/VectorDocument" },
+      "description": "Per-tenant vector embeddings for RAG document indexing and retrieval."
+    }
+  }
+}

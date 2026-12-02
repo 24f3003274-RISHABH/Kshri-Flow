@@ -1,0 +1,8 @@
+{
+  "name": "Cipher Flow",
+  "description": "Multi-tenant workflow automation, real-time DAG execution engine, and bidirectional MCP AI agent orchestration studio.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

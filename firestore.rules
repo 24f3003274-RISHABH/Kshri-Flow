@@ -1,0 +1,347 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global Safety Net (Default Deny)
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // -------------------------------------------------------------------------
+    // Hardened Global Primitives
+    // -------------------------------------------------------------------------
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isOwner(ownerId) {
+      return isSignedIn() && request.auth.uid == ownerId;
+    }
+
+    function isVerifiedOwner(ownerId) {
+      return isVerified() && request.auth.uid == ownerId;
+    }
+
+    function isValidString(val, minLen, maxLen) {
+      return val is string && val.size() >= minLen && val.size() <= maxLen;
+    }
+
+    function isValidTagList(tags) {
+      return tags is list
+        && tags.size() <= 10
+        && (tags.size() == 0 || (tags[0] is string && tags[0].size() <= 40));
+    }
+
+    function isValidNodeList(nodes) {
+      return nodes is list
+        && nodes.size() <= 100
+        && (nodes.size() == 0 || nodes[0] is map);
+    }
+
+    function isValidEdgeList(edges) {
+      return edges is list
+        && edges.size() <= 200
+        && (edges.size() == 0 || edges[0] is map);
+    }
+
+    function isValidWorkflowSettings(settings) {
+      return settings is map
+        && settings.keys().hasAll(['timezone', 'executionTimeoutMs', 'saveExecutionData'])
+        && settings.keys().hasOnly(['timezone', 'executionTimeoutMs', 'saveExecutionData'])
+        && isValidString(settings.timezone, 1, 64)
+        && settings.executionTimeoutMs is number
+        && settings.executionTimeoutMs >= 1000
+        && settings.executionTimeoutMs <= 300000
+        && settings.saveExecutionData is bool;
+    }
+
+    function isValidLogList(logs) {
+      return logs is list
+        && logs.size() <= 150
+        && (logs.size() == 0 || logs[0] is map);
+    }
+
+    function isValidToolList(tools) {
+      return tools is list
+        && tools.size() <= 30
+        && (tools.size() == 0 || tools[0] is map);
+    }
+
+    function isValidEmbedding(vec) {
+      return vec is list
+        && vec.size() >= 1
+        && vec.size() <= 3072
+        && vec[0] is number;
+    }
+
+    // -------------------------------------------------------------------------
+    // Validation Blueprints (Anti-Update-Gap)
+    // -------------------------------------------------------------------------
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll(['uid', 'email', 'displayName', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'email', 'displayName', 'photoURL', 'createdAt', 'updatedAt'])
+        && isValidId(data.uid)
+        && data.uid == userId
+        && data.uid == request.auth.uid
+        && isValidString(data.email, 3, 256)
+        && isValidString(data.displayName, 1, 128)
+        && (!('photoURL' in data) || isValidString(data.photoURL, 0, 512))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidWorkflow(data, workflowId) {
+      return data.keys().hasAll([
+          'id', 'ownerId', 'name', 'description', 'active', 'version',
+          'tags', 'nodes', 'edges', 'settings', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'ownerId', 'name', 'description', 'active', 'version',
+          'tags', 'nodes', 'edges', 'settings', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.id)
+        && data.id == workflowId
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && isValidString(data.name, 1, 160)
+        && isValidString(data.description, 0, 1000)
+        && data.active is bool
+        && data.version is int
+        && data.version >= 1
+        && data.version <= 100000
+        && isValidTagList(data.tags)
+        && isValidNodeList(data.nodes)
+        && isValidEdgeList(data.edges)
+        && isValidWorkflowSettings(data.settings)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidCredential(data, credentialId) {
+      return data.keys().hasAll([
+          'id', 'ownerId', 'name', 'type', 'encryptedPayload', 'keyHint', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'ownerId', 'name', 'type', 'encryptedPayload', 'keyHint', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.id)
+        && data.id == credentialId
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && isValidString(data.name, 1, 120)
+        && data.type in ['api_key', 'bearer_token', 'webhook_secret', 'basic_auth', 'smtp', 'database', 'oauth2', 'custom_header']
+        && isValidString(data.encryptedPayload, 1, 16384)
+        && isValidString(data.keyHint, 0, 64)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidExecution(data, executionId) {
+      return data.keys().hasAll([
+          'id', 'ownerId', 'workflowId', 'workflowName', 'status',
+          'triggerType', 'triggerPayload', 'startedAt', 'durationMs', 'nodeLogs'
+        ])
+        && data.keys().hasOnly([
+          'id', 'ownerId', 'workflowId', 'workflowName', 'status',
+          'triggerType', 'triggerPayload', 'startedAt', 'finishedAt', 'durationMs', 'nodeLogs', 'error'
+        ])
+        && isValidId(data.id)
+        && data.id == executionId
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && isValidId(data.workflowId)
+        && isValidString(data.workflowName, 1, 160)
+        && data.status in ['running', 'success', 'error', 'waiting_approval']
+        && isValidString(data.triggerType, 1, 64)
+        && data.triggerPayload is map
+        && data.startedAt is timestamp
+        && (!('finishedAt' in data) || data.finishedAt is timestamp)
+        && data.durationMs is number
+        && data.durationMs >= 0
+        && isValidLogList(data.nodeLogs)
+        && (!('error' in data) || isValidString(data.error, 0, 2000));
+    }
+
+    function isValidMcpEndpoint(data, serverId) {
+      return data.keys().hasAll([
+          'id', 'ownerId', 'workflowId', 'name', 'description', 'active',
+          'apiKeyHash', 'keyPrefix', 'tools', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'id', 'ownerId', 'workflowId', 'name', 'description', 'active',
+          'apiKeyHash', 'keyPrefix', 'tools', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.id)
+        && data.id == serverId
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && isValidId(data.workflowId)
+        && isValidString(data.name, 1, 120)
+        && isValidString(data.description, 0, 500)
+        && data.active is bool
+        && isValidString(data.apiKeyHash, 1, 128)
+        && isValidString(data.keyPrefix, 0, 24)
+        && isValidToolList(data.tools)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidVectorDocument(data, docId) {
+      return data.keys().hasAll(['id', 'ownerId', 'namespace', 'content', 'metadata', 'embedding', 'createdAt'])
+        && data.keys().hasOnly(['id', 'ownerId', 'namespace', 'content', 'metadata', 'embedding', 'createdAt'])
+        && isValidId(data.id)
+        && data.id == docId
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && isValidString(data.namespace, 1, 64)
+        && isValidString(data.content, 1, 12000)
+        && data.metadata is map
+        && isValidEmbedding(data.embedding)
+        && data.createdAt is timestamp;
+    }
+
+    // -------------------------------------------------------------------------
+    // Collection Match Blocks (Strict Multi-Tenant Isolation)
+    // -------------------------------------------------------------------------
+
+    match /users/{userId} {
+      allow get: if isValidId(userId) && isOwner(userId);
+      allow list: if false;
+      allow create: if isValidId(userId)
+        && isVerifiedOwner(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(userId)
+        && isVerifiedOwner(userId)
+        && isValidUserProfile(incoming(), userId)
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'photoURL', 'email', 'updatedAt']);
+      allow delete: if isValidId(userId) && isVerifiedOwner(userId);
+    }
+
+    match /workflows/{workflowId} {
+      allow get: if isValidId(workflowId) && isOwner(existing().ownerId);
+      allow list: if isSignedIn() && existing().ownerId == request.auth.uid;
+      allow create: if isValidId(workflowId)
+        && isVerified()
+        && isValidWorkflow(incoming(), workflowId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(workflowId)
+        && isVerified()
+        && isValidWorkflow(incoming(), workflowId)
+        && existing().ownerId == request.auth.uid
+        && incoming().id == existing().id
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          incoming().diff(existing()).affectedKeys().hasOnly(['name', 'description', 'active', 'version', 'tags', 'nodes', 'edges', 'settings', 'updatedAt'])
+          || incoming().diff(existing()).affectedKeys().hasOnly(['active', 'updatedAt'])
+        );
+      allow delete: if isValidId(workflowId) && isVerified() && existing().ownerId == request.auth.uid;
+    }
+
+    match /credentials/{credentialId} {
+      allow get: if isValidId(credentialId) && isOwner(existing().ownerId);
+      allow list: if isSignedIn() && existing().ownerId == request.auth.uid;
+      allow create: if isValidId(credentialId)
+        && isVerified()
+        && isValidCredential(incoming(), credentialId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isValidId(credentialId)
+        && isVerified()
+        && isValidCredential(incoming(), credentialId)
+        && existing().ownerId == request.auth.uid
+        && incoming().id == existing().id
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          incoming().diff(existing()).affectedKeys().hasOnly(['name', 'type', 'encryptedPayload', 'keyHint', 'updatedAt'])
+        );
+      allow delete: if isValidId(credentialId) && isVerified() && existing().ownerId == request.auth.uid;
+    }
+
+    match /executions/{executionId} {
+      allow get: if isValidId(executionId) && isOwner(existing().ownerId);
+      allow list: if isSignedIn() && existing().ownerId == request.auth.uid;
+      allow create: if isValidId(executionId)
+        && isVerified()
+        && isValidExecution(incoming(), executionId)
+        && incoming().startedAt == request.time
+        && exists(/databases/$(database)/documents/workflows/$(incoming().workflowId))
+        && get(/databases/$(database)/documents/workflows/$(incoming().workflowId)).data.ownerId == request.auth.uid;
+      allow update: if isValidId(executionId)
+        && isVerified()
+        && isValidExecution(incoming(), executionId)
+        && existing().ownerId == request.auth.uid
+        && existing().status in ['running', 'waiting_approval']
+        && incoming().id == existing().id
+        && incoming().ownerId == existing().ownerId
+        && incoming().workflowId == existing().workflowId
+        && incoming().startedAt == existing().startedAt
+        && (
+          (incoming().diff(existing()).affectedKeys().hasOnly(['status', 'finishedAt', 'durationMs', 'nodeLogs', 'error'])
+            && (!('finishedAt' in incoming()) || incoming().finishedAt == request.time))
+        );
+      allow delete: if isValidId(executionId) && isVerified() && existing().ownerId == request.auth.uid;
+    }
+
+    match /mcpEndpoints/{serverId} {
+      allow get: if isValidId(serverId) && isOwner(existing().ownerId);
+      allow list: if isSignedIn() && existing().ownerId == request.auth.uid;
+      allow create: if isValidId(serverId)
+        && isVerified()
+        && isValidMcpEndpoint(incoming(), serverId)
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && exists(/databases/$(database)/documents/workflows/$(incoming().workflowId))
+        && get(/databases/$(database)/documents/workflows/$(incoming().workflowId)).data.ownerId == request.auth.uid;
+      allow update: if isValidId(serverId)
+        && isVerified()
+        && isValidMcpEndpoint(incoming(), serverId)
+        && existing().ownerId == request.auth.uid
+        && incoming().id == existing().id
+        && incoming().ownerId == existing().ownerId
+        && incoming().workflowId == existing().workflowId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          incoming().diff(existing()).affectedKeys().hasOnly(['name', 'description', 'active', 'apiKeyHash', 'keyPrefix', 'tools', 'updatedAt'])
+        );
+      allow delete: if isValidId(serverId) && isVerified() && existing().ownerId == request.auth.uid;
+    }
+
+    match /vectorDocuments/{docId} {
+      allow get: if isValidId(docId) && isOwner(existing().ownerId);
+      allow list: if isSignedIn() && existing().ownerId == request.auth.uid;
+      allow create: if isValidId(docId)
+        && isVerified()
+        && isValidVectorDocument(incoming(), docId)
+        && incoming().createdAt == request.time;
+      allow update: if false;
+      allow delete: if isValidId(docId) && isVerified() && existing().ownerId == request.auth.uid;
+    }
+  }
+}

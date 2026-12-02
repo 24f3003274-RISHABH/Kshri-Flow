@@ -1,0 +1,176 @@
+@import "tailwindcss";
+@import "@xyflow/react/dist/style.css";
+
+@layer base {
+  :root {
+    --font-display: 'Plus Jakarta Sans', system-ui, -apple-system, sans-serif;
+    --font-sans: 'DM Sans', system-ui, -apple-system, sans-serif;
+    --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+  }
+
+  html,
+  body,
+  #root {
+    height: 100%;
+    width: 100%;
+    overflow: hidden;
+    background-color: #0B0F17;
+    color: #E6EDF7;
+    font-family: var(--font-sans);
+    letter-spacing: 0.005em;
+  }
+
+  h1,
+  h2,
+  h3,
+  h4 {
+    font-family: var(--font-display);
+  }
+
+  code,
+  pre,
+  .font-mono {
+    font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+/* Custom slim industrial scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: #0B0F17;
+}
+
+::-webkit-scrollbar-thumb {
+  background: #232D42;
+  border-radius: 3px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: #33425F;
+}
+
+/* React Flow Dark Industrial Obsidian Canvas Overrides */
+.react-flow__background {
+  background-color: #0B0F17;
+}
+
+.react-flow__controls {
+  background: #131926;
+  border: 1px solid #232D42;
+  border-radius: 8px;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+  overflow: hidden;
+}
+
+.react-flow__controls-button {
+  background: #131926 !important;
+  border-bottom: 1px solid #232D42 !important;
+  fill: #94A3B8 !important;
+  color: #94A3B8 !important;
+  width: 28px !important;
+  height: 28px !important;
+}
+
+.react-flow__controls-button:hover {
+  background: #1B2336 !important;
+  fill: #00E5FF !important;
+  color: #00E5FF !important;
+}
+
+.react-flow__minimap {
+  background: #101521 !important;
+  border: 1px solid #232D42 !important;
+  border-radius: 8px;
+}
+
+.react-flow__edge-path {
+  stroke-linecap: round;
+}
+
+/* Animated execution data-flow stroke */
+@keyframes cipherFlowDash {
+  from {
+    stroke-dashoffset: 24;
+  }
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
+.cipher-edge-flowing {
+  stroke-dasharray: 6 6;
+  animation: cipherFlowDash 0.65s linear infinite;
+}
+
+@keyframes cipherNodeRunningRing {
+  0%,
+  100% {
+    box-shadow: 0 0 0 1px rgba(0, 229, 255, 0.75), 0 0 22px rgba(0, 229, 255, 0.25);
+  }
+  50% {
+    box-shadow: 0 0 0 2px rgba(0, 229, 255, 0.95), 0 0 30px rgba(0, 229, 255, 0.4);
+  }
+}
+
+.cipher-node-running {
+  animation: cipherNodeRunningRing 1.4s ease-in-out infinite;
+}
+
+/* Official Google Sign-In Material Button Styling */
+.gsi-material-button {
+  user-select: none;
+  background-color: #FFFFFF;
+  color: #1F1F1F;
+  border: 1px solid #747775;
+  border-radius: 6px;
+  cursor: pointer;
+  font-family: var(--font-sans);
+  font-size: 14px;
+  font-weight: 500;
+  height: 40px;
+  padding: 0 14px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition: background-color 160ms ease, box-shadow 160ms ease;
+}
+
+.gsi-material-button:hover {
+  background-color: #F8FAFC;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.25);
+}
+
+.gsi-material-button-content-wrapper {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.gsi-material-button-icon {
+  height: 18px;
+  width: 18px;
+  flex-shrink: 0;
+}
+
+/* CodeMirror Dark Industrial Integration */
+.cm-editor {
+  background-color: #0B0F17 !important;
+  font-family: var(--font-mono) !important;
+  font-size: 12.5px !important;
+  border-radius: 6px;
+}
+
+.cm-gutters {
+  background-color: #0E131E !important;
+  border-right: 1px solid #1E2738 !important;
+  color: #52607A !important;
+}
