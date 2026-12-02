@@ -16,8 +16,10 @@ import {
 import {
   Eraser,
   LayoutGrid,
+  Loader2,
   Maximize2,
   MessageSquare,
+  Play,
   StickyNote,
 } from 'lucide-react';
 import type {
@@ -47,6 +49,8 @@ interface WorkflowCanvasProps {
   onClearRunState: () => void;
   onUpdateSticky: (id: string, title: string, content: string) => void;
   onOpenChatPreview: () => void;
+  onRunDemoTest: () => void;
+  isExecuting: boolean;
 }
 
 const NODE_TYPES = {
@@ -73,6 +77,8 @@ function InnerCanvas({
   onClearRunState,
   onUpdateSticky,
   onOpenChatPreview,
+  onRunDemoTest,
+  isExecuting,
 }: WorkflowCanvasProps) {
   const wrapperRef = useRef<HTMLDivElement>(null);
   const { screenToFlowPosition, fitView } = useReactFlow();
@@ -227,6 +233,18 @@ function InnerCanvas({
 
       {/* Floating Precision Studio Toolbar */}
       <div className="absolute top-3 left-3 z-20 flex items-center gap-1.5 p-1 rounded-lg bg-[#131926]/95 border border-[#232D42]">
+        <button
+          onClick={onRunDemoTest}
+          disabled={isExecuting}
+          className="px-2.5 py-1.5 rounded-md text-xs font-semibold text-[#0B0F17] bg-[#00E5FF] hover:bg-[#33ECFF] disabled:opacity-60 inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
+          title="Execute Google Form Auto-Confirmation & Lead Logger demo and inspect Gmail output"
+        >
+          {isExecuting ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Play className="w-3.5 h-3.5 fill-current" />}
+          <span>Run Demo Test</span>
+        </button>
+
+        <div className="w-px h-4 bg-[#232D42] mx-0.5" />
+
         <button
           onClick={() => {
             onAutoLayout();

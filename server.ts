@@ -23,6 +23,16 @@ import { store } from './server/storageAdapter';
 import { executionBus, workflowRunner } from './server/workflowRunner';
 import { cronManager } from './server/cronManager';
 import { webhookRegistry } from './server/webhookRegistry';
+import { formsPoller } from './server/formsPoller';
+import {
+  createGoogleOAuthUrl,
+  fetchGoogleFormResponses,
+  getGoogleFormSchema,
+  handleGoogleOAuthCallback,
+  listGoogleForms,
+  resolveGoogleAuth,
+  saveGoogleWorkspaceSessionCredential,
+} from './server/googleWorkspace';
 import { evaluateExpressionString, type NodeLineageRecord } from './server/expressionEngine';
 import {
   discoverExternalMcpTools,
@@ -84,16 +94,18 @@ async function bootstrap(): Promise<void> {
   // Hydrate persistent database and automatically restore all active Cron schedules,
   // live Webhook listeners, and MCP Server endpoints so active workflows survive restarts.
   await store.init();
+  formsPoller.init();
   const activeWorkflows = await store.listAllActiveWorkflows();
   let restoredMcpCount = 0;
   for (const wf of activeWorkflows) {
     cronManager.syncWorkflow(wf);
     webhookRegistry.syncWorkflow(wf);
+    formsPoller.syncWorkflow(wf);
     const eps = await syncWorkflowMcpEndpoints(wf);
     restoredMcpCount += eps.length;
   }
   console.log(
-    `[Kshri Flow] Restored ${activeWorkflows.length} active workflow(s) (${cronManager.getActiveJobCount()} cron schedules, ${webhookRegistry.getActiveCount()} webhooks, ${restoredMcpCount} MCP endpoints)`
+    `[Kshri Flow] Restored ${activeWorkflows.length} active workflow(s) (${cronManager.getActiveJobCount()} cron schedules, ${webhookRegistry.getActiveCount()} webhooks, ${formsPoller.getActiveCount()} form pollers, ${restoredMcpCount} MCP endpoints)`
   );
 
   const app = express();
@@ -186,12 +198,14 @@ async function bootstrap(): Promise<void> {
       await store.upsertWorkflow(workflow);
       cronManager.syncWorkflow(workflow);
       webhookRegistry.syncWorkflow(workflow);
+      formsPoller.syncWorkflow(workflow);
       const syncedEndpoints = await syncWorkflowMcpEndpoints(workflow);
 
       res.json({
         synced: true,
         activeCronJobs: cronManager.getActiveJobCount(),
         activeWebhooks: webhookRegistry.getActiveCount(),
+        activeFormPollers: formsPoller.getActiveCount(),
         mcpEndpoints: syncedEndpoints,
       });
     } catch (err) {
@@ -204,6 +218,7 @@ async function bootstrap(): Promise<void> {
       const { workflowId } = req.params;
       cronManager.disarmWorkflow(workflowId);
       webhookRegistry.disarmWorkflow(workflowId);
+      formsPoller.disarmWorkflow(workflowId);
       await store.deleteWorkflow(workflowId);
       res.json({ deleted: true, workflowId });
     } catch (err) {
@@ -211,7 +226,7 @@ async function bootstrap(): Promise<void> {
     }
   });
 
-  // Live Persistent Cron & Webhook Registry Inspection
+  // Live Persistent Cron, Webhook & Google Forms Poller Registry Inspection
   app.get('/api/system/registry', (req: Request, res: Response) => {
     const ownerId = String(req.query.ownerId || '').trim();
     res.json({
@@ -220,6 +235,7 @@ async function bootstrap(): Promise<void> {
       storageDriver: store.driverName,
       activeCronJobs: ownerId ? cronManager.listJobsByOwner(ownerId) : cronManager.listAll(),
       activeWebhooks: ownerId ? webhookRegistry.listByOwner(ownerId) : webhookRegistry.listAll(),
+      activeFormPollers: formsPoller.listActivePollers(ownerId || undefined),
     });
   });
 
@@ -286,15 +302,17 @@ async function bootstrap(): Promise<void> {
   // ---------------------------------------------------------------------------
   app.post('/api/workflows/execute', async (req: Request, res: Response) => {
     try {
-      const { workflow, ownerId, triggerNodeId, triggerType, triggerPayload, credentials, asyncMode } = req.body as {
-        workflow?: WorkflowGraph;
-        ownerId?: string;
-        triggerNodeId?: string;
-        triggerType?: string;
-        triggerPayload?: Record<string, unknown>;
-        credentials?: CredentialRecord[];
-        asyncMode?: boolean;
-      };
+      const { workflow, ownerId, triggerNodeId, triggerType, triggerPayload, credentials, asyncMode, demoDryRun } =
+        req.body as {
+          workflow?: WorkflowGraph;
+          ownerId?: string;
+          triggerNodeId?: string;
+          triggerType?: string;
+          triggerPayload?: Record<string, unknown>;
+          credentials?: CredentialRecord[];
+          asyncMode?: boolean;
+          demoDryRun?: boolean;
+        };
 
       if (!workflow || !ownerId) {
         res.status(400).json({ error: 'workflow and ownerId are required.' });
@@ -328,6 +346,7 @@ async function bootstrap(): Promise<void> {
             triggerPayload: triggerPayload || {},
             workspaceAccessToken,
             executionId,
+            demoDryRun: Boolean(demoDryRun),
           })
           .catch((err) => console.error('[Kshri Flow WorkflowRunner] Async execution failed:', err));
         res.json({ executionId, status: 'running' });
@@ -342,6 +361,7 @@ async function bootstrap(): Promise<void> {
         triggerPayload: triggerPayload || {},
         workspaceAccessToken,
         executionId,
+        demoDryRun: Boolean(demoDryRun),
       });
 
       res.json(result);
@@ -466,6 +486,256 @@ async function bootstrap(): Promise<void> {
       }
     }
     res.json({ synced: credentials.length });
+  });
+
+  // ---------------------------------------------------------------------------
+  // Google OAuth 2.0 Credential Integration (/api/oauth/google + callback + session sync)
+  // ---------------------------------------------------------------------------
+  app.get('/api/oauth/google', (req: Request, res: Response) => {
+    const ownerId = String(req.query.ownerId || 'local_studio_operator').trim();
+    const proto = String(req.headers['x-forwarded-proto'] || req.protocol || 'http').split(',')[0].trim();
+    const host = String(req.headers['x-forwarded-host'] || req.get('host') || `localhost:${PORT}`);
+    const reqOrigin = `${proto}://${host}`;
+    const result = createGoogleOAuthUrl(ownerId, reqOrigin);
+
+    if (req.query.redirect === '1' && result.configured && result.url) {
+      res.redirect(result.url);
+      return;
+    }
+
+    res.json({
+      ...result,
+      mode: result.configured ? 'custom_oauth2_offline' : 'firebase_workspace_popup',
+    });
+  });
+
+  app.get(['/api/oauth/google/callback', '/api/oauth/google/callback/'], async (req: Request, res: Response) => {
+    const code = String(req.query.code || '');
+    const state = String(req.query.state || '');
+    const oauthErr = String(req.query.error || '');
+
+    const renderPopupCloseHtml = (payload: Record<string, unknown>, heading: string, subtitle: string) => {
+      const safeJson = JSON.stringify(payload).replace(/</g, '\\u003c');
+      return `<!doctype html>
+<html lang="en">
+  <head><meta charset="utf-8" /><title>Kshri Flow — Google OAuth</title></head>
+  <body style="background:#0B0F17;color:#E6EDF7;font-family:system-ui,sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;margin:0;">
+    <div style="text-align:center;max-width:420px;padding:24px;border:1px solid #232D42;border-radius:12px;background:#131926;">
+      <h2 style="margin:0 0 8px;font-size:16px;">${heading}</h2>
+      <p style="margin:0;font-size:13px;color:#94A3B8;">${subtitle}</p>
+    </div>
+    <script>
+      try {
+        if (window.opener) {
+          window.opener.postMessage(${safeJson}, '*');
+        }
+      } catch (e) {}
+      setTimeout(function () { window.close(); }, 600);
+    </script>
+  </body>
+</html>`;
+    };
+
+    if (oauthErr || !code || !state) {
+      res
+        .status(400)
+        .type('html')
+        .send(
+          renderPopupCloseHtml(
+            { type: 'KSHRI_GOOGLE_OAUTH_ERROR', error: oauthErr || 'Missing authorization code or state.' },
+            'Google Authorization Cancelled',
+            'You can close this window and retry from Kshri Flow Credentials Manager.'
+          )
+        );
+      return;
+    }
+
+    try {
+      const { credential, email } = await handleGoogleOAuthCallback(code, state);
+      res
+        .status(200)
+        .type('html')
+        .send(
+          renderPopupCloseHtml(
+            { type: 'KSHRI_GOOGLE_OAUTH_SUCCESS', credential, email },
+            'Google Account Connected',
+            `Encrypted OAuth tokens for ${email} saved to Kshri Flow Vault. Closing window...`
+          )
+        );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      res
+        .status(400)
+        .type('html')
+        .send(
+          renderPopupCloseHtml(
+            { type: 'KSHRI_GOOGLE_OAUTH_ERROR', error: msg },
+            'Google OAuth Error',
+            msg.replace(/[<>&]/g, '')
+          )
+        );
+    }
+  });
+
+  app.post('/api/oauth/google/session', async (req: Request, res: Response) => {
+    try {
+      const { ownerId, email } = req.body as { ownerId?: string; email?: string };
+      const authHeader = String(req.headers['x-workspace-token'] || '');
+      const accessToken = authHeader.startsWith('Bearer ')
+        ? authHeader.slice(7).trim()
+        : authHeader.trim();
+
+      if (!ownerId || !accessToken) {
+        res.status(400).json({ error: 'ownerId and x-workspace-token header are required.' });
+        return;
+      }
+
+      const credential = await saveGoogleWorkspaceSessionCredential({
+        ownerId,
+        email: email || 'Google Workspace',
+        accessToken,
+      });
+      res.json({ credential });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  // ---------------------------------------------------------------------------
+  // Real Google Forms Discovery, Question Mapping & Test Submission Fetch
+  // ---------------------------------------------------------------------------
+  app.get('/api/google/forms', async (req: Request, res: Response) => {
+    try {
+      const ownerId = String(req.query.ownerId || 'local_studio_operator').trim();
+      const credentialId = String(req.query.credentialId || '').trim() || undefined;
+      const authHeader = String(req.headers['x-workspace-token'] || '');
+      const workspaceAccessToken = authHeader.startsWith('Bearer ')
+        ? authHeader.slice(7).trim()
+        : authHeader.trim() || undefined;
+
+      const auth = await resolveGoogleAuth({ ownerId, credentialId, workspaceAccessToken });
+      if (!auth || auth.mode !== 'oauth2') {
+        res.status(401).json({
+          error: 'Google Account not connected. Click "Sign in with Google" in Credentials Manager to load your Google Forms.',
+        });
+        return;
+      }
+
+      const forms = await listGoogleForms(auth.client);
+      res.json({ forms });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.get('/api/google/forms/:formId/schema', async (req: Request, res: Response) => {
+    try {
+      const { formId } = req.params;
+      const ownerId = String(req.query.ownerId || 'local_studio_operator').trim();
+      const credentialId = String(req.query.credentialId || '').trim() || undefined;
+      const authHeader = String(req.headers['x-workspace-token'] || '');
+      const workspaceAccessToken = authHeader.startsWith('Bearer ')
+        ? authHeader.slice(7).trim()
+        : authHeader.trim() || undefined;
+
+      const auth = await resolveGoogleAuth({ ownerId, credentialId, workspaceAccessToken });
+      if (!auth || auth.mode !== 'oauth2') {
+        res.status(401).json({ error: 'Google Account OAuth required to inspect Google Form schema.' });
+        return;
+      }
+
+      const schema = await getGoogleFormSchema(auth.client, formId);
+      res.json({ schema });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.post('/api/google/forms/:formId/fetch-test', async (req: Request, res: Response) => {
+    try {
+      const { formId } = req.params;
+      const { ownerId, credentialId } = req.body as { ownerId?: string; credentialId?: string };
+      const authHeader = String(req.headers['x-workspace-token'] || '');
+      const workspaceAccessToken = authHeader.startsWith('Bearer ')
+        ? authHeader.slice(7).trim()
+        : authHeader.trim() || undefined;
+
+      const cleanId = (formId || '').trim();
+      const auth = await resolveGoogleAuth({
+        ownerId: ownerId || 'local_studio_operator',
+        credentialId,
+        workspaceAccessToken,
+      });
+
+      if (cleanId && cleanId !== 'demo' && auth && auth.mode === 'oauth2') {
+        const { schema, submissions } = await fetchGoogleFormResponses(auth.client, cleanId);
+        if (submissions.length > 0) {
+          const latest = submissions[submissions.length - 1];
+          res.json({
+            source: 'live_google_form',
+            schema,
+            totalResponses: submissions.length,
+            submission: latest.fields,
+          });
+          return;
+        }
+        // Connected real form exists, but has 0 responses yet: build realistic test item matching real form questions!
+        const syntheticFields: Record<string, unknown> = {
+          'Response ID': `sample_${crypto.randomBytes(5).toString('hex')}`,
+          'Submitted At': new Date().toISOString(),
+          'Form Title': schema.title,
+          formId: schema.formId,
+        };
+        for (const q of schema.questions) {
+          const lower = q.title.toLowerCase();
+          if (lower.includes('email')) syntheticFields[q.title] = 'aarav.sharma@vertexcloud.io';
+          else if (lower.includes('name')) syntheticFields[q.title] = 'Aarav Sharma';
+          else if (lower.includes('company') || lower.includes('org')) syntheticFields[q.title] = 'Vertex Cloud Labs';
+          else syntheticFields[q.title] = `Sample response for ${q.title}`;
+        }
+        res.json({
+          source: 'sample_from_live_schema',
+          schema,
+          totalResponses: 0,
+          submission: syntheticFields,
+        });
+        return;
+      }
+
+      // No live formId or Google account connected yet: return rich demo submission for instant testing
+      res.json({
+        source: 'sample_submission',
+        totalResponses: 1,
+        schema: {
+          formId: cleanId || 'demo',
+          title: 'Product Launch Early Access Registration',
+          description: 'Sample form schema for instant pipeline testing',
+          questions: [
+            { questionId: 'q_full_name', title: 'Full Name', type: 'text' },
+            { questionId: 'q_email', title: 'Email Address', type: 'text' },
+            { questionId: 'q_company', title: 'Company', type: 'text' },
+            { questionId: 'q_use_case', title: 'Primary Use Case', type: 'text' },
+          ],
+          questionMap: {
+            q_full_name: 'Full Name',
+            q_email: 'Email Address',
+            q_company: 'Company',
+            q_use_case: 'Primary Use Case',
+          },
+        },
+        submission: {
+          'Response ID': `ACYDBNh8k2_${crypto.randomBytes(4).toString('hex')}`,
+          'Submitted At': new Date().toISOString(),
+          'Form Title': 'Product Launch Early Access Registration',
+          'Full Name': 'Aarav Sharma',
+          'Email Address': 'aarav.sharma@vertexcloud.io',
+          Company: 'Vertex Cloud Labs',
+          'Primary Use Case': 'Automate onboarding emails and CRM lead logging',
+        },
+      });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : String(err) });
+    }
   });
 
   // ---------------------------------------------------------------------------

@@ -38,6 +38,7 @@ export class WorkflowRunner {
     triggerPayload?: Record<string, unknown>;
     workspaceAccessToken?: string;
     executionId?: string;
+    demoDryRun?: boolean;
   }): Promise<WorkflowExecution> {
     const { workflow, ownerId } = params;
     const executionId = params.executionId || `exec_${crypto.randomBytes(6).toString('hex')}`;
@@ -176,6 +177,7 @@ export class WorkflowRunner {
                 lineageById,
                 parentNodeId: current.parentNodeId,
                 workspaceAccessToken: params.workspaceAccessToken,
+                demoDryRun: params.demoDryRun,
               });
               lastErr = undefined;
               break;

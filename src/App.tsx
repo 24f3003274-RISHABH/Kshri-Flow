@@ -69,12 +69,16 @@ function createWorkflowFromTemplate(template: WorkflowTemplate, ownerId: string)
 function detectMutatingWorkspaceActions(nodes: WorkflowNode[]): WorkspaceMutationSummary[] {
   const list: WorkspaceMutationSummary[] = [];
   for (const n of nodes) {
-    if (n.type === 'gmail_action' && String(n.config.operation || 'search') === 'send') {
+    if (
+      n.type === 'gmail_action' &&
+      (String(n.config.operation || 'send') === 'send' || String(n.config.operation || 'send') === 'reply')
+    ) {
+      const op = String(n.config.operation || 'send') === 'reply' ? 'Reply via Gmail' : 'Send an email via Gmail';
       list.push({
         nodeLabel: n.label,
-        actionDescription: `Send an email via Gmail to "${String(n.config.to || 'recipient')}" with subject "${String(n.config.subject || '')}".`,
+        actionDescription: `${op} to "${String(n.config.to || 'recipient')}" with subject "${String(n.config.subject || '')}".`,
       });
-    } else if (n.type === 'google_sheets_action' && String(n.config.operation || 'read') === 'append') {
+    } else if (n.type === 'google_sheets_action' && String(n.config.operation || 'append') === 'append') {
       list.push({
         nodeLabel: n.label,
         actionDescription: `Append rows to Google Sheet "${String(n.config.spreadsheetId || 'configured sheet')}" (${String(n.config.range || 'A1')}).`,
@@ -249,11 +253,37 @@ function StudioApp() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  // Listen for Custom Google OAuth 2.0 Popup Callback messages
+  useEffect(() => {
+    const onMessage = (event: MessageEvent) => {
+      const origin = event.origin || '';
+      const isTrusted =
+        origin === window.location.origin ||
+        origin.endsWith('.run.app') ||
+        origin.startsWith('http://localhost') ||
+        origin.startsWith('http://127.0.0.1');
+      if (!isTrusted || !event.data || typeof event.data !== 'object') return;
+      const msg = event.data as { type?: string; credential?: CredentialRecord; email?: string; error?: string };
+      if (msg.type === 'KSHRI_GOOGLE_OAUTH_SUCCESS' && msg.credential) {
+        const cred = msg.credential;
+        setCredentials((prev) => [cred, ...prev.filter((c) => c.id !== cred.id)]);
+        if (user?.emailVerified) {
+          saveCredentialToFirestore(cred).catch(() => {});
+        }
+        showToast(`Google Account (${msg.email || 'OAuth 2.0'}) connected and encrypted in Vault.`);
+      } else if (msg.type === 'KSHRI_GOOGLE_OAUTH_ERROR') {
+        showToast(msg.error || 'Google OAuth authorization was cancelled.');
+      }
+    };
+    window.addEventListener('message', onMessage);
+    return () => window.removeEventListener('message', onMessage);
+  }, [showToast, user]);
+
   // ---------------------------------------------------------------------------
   // Live WebSocket Telemetry Connection (/ws/telemetry)
   // ---------------------------------------------------------------------------
   const handleTelemetryEvent = useCallback(
-    (ev: LiveExecutionEvent) => {
+    (ev: LiveExecutionEvent, forceWorkflowId?: string) => {
       if (ev.type === 'webhook:test_captured' && ev.nodeId && ev.payload) {
         setIsListeningWebhook(false);
         const capturedLog: NodeExecutionLog = {
@@ -276,7 +306,7 @@ function StudioApp() {
         return;
       }
 
-      if (ev.workflowId !== activeWorkflow?.id) return;
+      if (ev.workflowId !== (forceWorkflowId || activeWorkflow?.id)) return;
 
       if (ev.type === 'execution:start') {
         setNodeRunState({});
@@ -485,7 +515,16 @@ function StudioApp() {
   // Execution Runner (SSE Live Stream + Mandatory Google Workspace Confirmation)
   // ---------------------------------------------------------------------------
   const runWorkflowInternal = useCallback(
-    async (triggerPayload?: Record<string, unknown>, triggerType = 'manual') => {
+    async (
+      triggerPayload?: Record<string, unknown>,
+      triggerType = 'manual',
+      options?: {
+        workflowOverride?: WorkflowGraph;
+        demoDryRun?: boolean;
+        autoSelectNodeIdOnComplete?: string;
+      }
+    ) => {
+      const targetWf = options?.workflowOverride || activeWorkflow;
       setIsExecuting(true);
       setNodeRunState({});
       setActiveEdgeIds(new Set());
@@ -502,12 +541,13 @@ function StudioApp() {
           method: 'POST',
           headers,
           body: JSON.stringify({
-            workflow: activeWorkflow,
+            workflow: targetWf,
             ownerId,
             triggerType,
             triggerPayload: triggerPayload || {},
             credentials,
             asyncMode: true,
+            demoDryRun: Boolean(options?.demoDryRun),
           }),
         });
 
@@ -521,12 +561,17 @@ function StudioApp() {
         sse.onmessage = (msg) => {
           try {
             const ev = JSON.parse(msg.data) as LiveExecutionEvent;
-            handleTelemetryEvent(ev);
+            handleTelemetryEvent(ev, targetWf.id);
             if (ev.type === 'execution:complete' || ev.type === 'execution:error') {
               sse.close();
+              if (ev.type === 'execution:complete' && options?.autoSelectNodeIdOnComplete) {
+                setSelectedNodeId(options.autoSelectNodeIdOnComplete);
+              }
               showToast(
                 ev.type === 'execution:complete'
-                  ? `Workflow completed in ${ev.durationMs ?? 0}ms.`
+                  ? options?.demoDryRun
+                    ? `Demo pipeline completed in ${ev.durationMs ?? 0}ms — inspect the rendered Gmail confirmation output.`
+                    : `Workflow completed in ${ev.durationMs ?? 0}ms.`
                   : `Execution failed: ${ev.error || 'See node inspector'}`
               );
             }
@@ -563,6 +608,59 @@ function StudioApp() {
     },
     [activeWorkflow.nodes, runWorkflowInternal]
   );
+
+  const handleRunDemoTest = useCallback(() => {
+    let targetWf = activeWorkflow;
+    const hasFormsDemo = targetWf.nodes.some((n) => n.type === 'google_forms_trigger');
+
+    if (!hasFormsDemo) {
+      const existingDemo = workflows.find((w) => w.nodes.some((n) => n.type === 'google_forms_trigger'));
+      if (existingDemo) {
+        targetWf = existingDemo;
+        setActiveWorkflowId(existingDemo.id);
+      } else {
+        const freshDemo = createWorkflowFromTemplate(WORKFLOW_TEMPLATES[0], ownerId);
+        targetWf = freshDemo;
+        setWorkflows((prev) => [freshDemo, ...prev]);
+        setActiveWorkflowId(freshDemo.id);
+        syncWorkflowToServer(freshDemo, true).catch(() => {});
+      }
+    }
+
+    const gmailNode = targetWf.nodes.find((n) => n.type === 'gmail_action');
+    const hasGoogleAuth =
+      hasWorkspaceToken || credentials.some((c) => c.type === 'oauth2' || c.type === 'smtp');
+    const mutations = detectMutatingWorkspaceActions(targetWf.nodes);
+
+    if (hasGoogleAuth && mutations.length > 0) {
+      setPendingWorkspaceConfirm({
+        mutations,
+        onProceed: () => {
+          setPendingWorkspaceConfirm(null);
+          void runWorkflowInternal(undefined, 'demo_test', {
+            workflowOverride: targetWf,
+            demoDryRun: false,
+            autoSelectNodeIdOnComplete: gmailNode?.id,
+          });
+        },
+      });
+      return;
+    }
+
+    void runWorkflowInternal(undefined, 'demo_test', {
+      workflowOverride: targetWf,
+      demoDryRun: !hasGoogleAuth,
+      autoSelectNodeIdOnComplete: gmailNode?.id,
+    });
+  }, [
+    activeWorkflow,
+    credentials,
+    hasWorkspaceToken,
+    ownerId,
+    runWorkflowInternal,
+    syncWorkflowToServer,
+    workflows,
+  ]);
 
   const runTestStepInternal = useCallback(
     async (node: WorkflowNode, inputItems: ExecutionItem[]) => {
@@ -891,6 +989,8 @@ function StudioApp() {
           }}
           onUpdateSticky={handleUpdateSticky}
           onOpenChatPreview={() => setChatOpen(true)}
+          onRunDemoTest={handleRunDemoTest}
+          isExecuting={isExecuting}
         />
 
         {selectedNode && selectedNode.type !== 'sticky_note' && (
@@ -916,6 +1016,17 @@ function StudioApp() {
               }))
             }
             onTestStep={handleTestStep}
+            onInjectNodeLog={(log) => {
+              setLatestLogs((prev) => ({ ...prev, [log.nodeId]: log }));
+              setNodeRunState((prev) => ({
+                ...prev,
+                [log.nodeId]: {
+                  status: log.status,
+                  itemCount: log.outputItems.length,
+                  durationMs: log.durationMs,
+                },
+              }));
+            }}
             isTestingStep={isTestingStep}
             onClose={() => setSelectedNodeId(null)}
             onOpenVault={() => setVaultOpen(true)}
@@ -946,6 +1057,8 @@ function StudioApp() {
         onClose={() => setVaultOpen(false)}
         credentials={credentials}
         ownerId={ownerId}
+        user={user}
+        hasWorkspaceToken={hasWorkspaceToken}
         onCreateCredential={async (cred) => {
           setCredentials((prev) => [cred, ...prev.filter((c) => c.id !== cred.id)]);
           if (user?.emailVerified) {
@@ -959,6 +1072,11 @@ function StudioApp() {
             await deleteCredentialFromFirestore(id);
           }
           showToast('Credential deleted from Vault.');
+        }}
+        onGoogleAccountConnected={(u, hasWs) => {
+          setUser(u);
+          setHasWorkspaceToken(hasWs);
+          showToast(`Google Account (${u.email || 'Workspace'}) connected for Forms, Gmail & Sheets.`);
         }}
       />
 
@@ -992,6 +1110,30 @@ function StudioApp() {
         onAuthUpdated={(u, hasWs) => {
           setUser(u);
           setHasWorkspaceToken(hasWs);
+          const wsToken = getWorkspaceAccessToken();
+          if (hasWs && wsToken) {
+            fetch('/api/oauth/google/session', {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                'x-workspace-token': `Bearer ${wsToken}`,
+              },
+              body: JSON.stringify({
+                ownerId: u.uid,
+                email: u.email || 'Google Workspace',
+              }),
+            })
+              .then((r) => r.json())
+              .then((d: { credential?: CredentialRecord }) => {
+                if (d.credential) {
+                  setCredentials((prev) => [d.credential!, ...prev.filter((c) => c.id !== d.credential!.id)]);
+                  if (u.emailVerified) {
+                    saveCredentialToFirestore(d.credential).catch(() => {});
+                  }
+                }
+              })
+              .catch(() => {});
+          }
           showToast(hasWs ? 'Signed in & Google Workspace connected.' : 'Signed in to Kshri Flow.');
         }}
       />

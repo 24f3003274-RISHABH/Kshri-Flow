@@ -35,6 +35,7 @@ import { CATEGORY_META, getNodeCatalogEntry } from '../shared/nodeCatalog';
 import { NodeIcon } from './NodeIcon';
 import { EXPRESSION_DRAG_MIME, ExpressionField } from './ExpressionField';
 import type { PreviewEvalContext } from '../lib/expressionPreview';
+import { getWorkspaceAccessToken } from '../lib/firebase';
 
 interface NodeInspectorDrawerProps {
   workflow: WorkflowGraph;
@@ -48,6 +49,7 @@ interface NodeInspectorDrawerProps {
   onUpdateNode: (updated: WorkflowNode) => void;
   onUpdateVariables?: (variables: Record<string, string>) => void;
   onTestStep: (node: WorkflowNode, inputItems: ExecutionItem[]) => Promise<void>;
+  onInjectNodeLog?: (log: NodeExecutionLog) => void;
   isTestingStep: boolean;
   onClose: () => void;
   onOpenVault: () => void;
@@ -96,6 +98,7 @@ export function NodeInspectorDrawer({
   onUpdateNode,
   onUpdateVariables,
   onTestStep,
+  onInjectNodeLog,
   isTestingStep,
   onClose,
   onOpenVault,
@@ -115,12 +118,21 @@ export function NodeInspectorDrawer({
   const [newVarKey, setNewVarKey] = useState('');
   const [newVarVal, setNewVarVal] = useState('');
 
+  // Google Forms Trigger state
+  const [googleFormsList, setGoogleFormsList] = useState<Array<{ id: string; name: string; modifiedTime?: string }>>([]);
+  const [loadingForms, setLoadingForms] = useState(false);
+  const [fetchingFormTest, setFetchingFormTest] = useState(false);
+  const [formsStatusMsg, setFormsStatusMsg] = useState<string | null>(null);
+  const [formsError, setFormsError] = useState<string | null>(null);
+
   const catalog = getNodeCatalogEntry(node.type);
   const catMeta = CATEGORY_META[node.category];
   const cfg = node.config || {};
 
   useEffect(() => {
     setMcpError(null);
+    setFormsError(null);
+    setFormsStatusMsg(null);
     setPreviewItemIdx(0);
   }, [node.id]);
 
@@ -244,10 +256,136 @@ export function NodeInspectorDrawer({
   }, [workflow.edges, workflow.nodes, node.id, node.type]);
 
   const isWorkspaceNode =
+    node.type === 'google_forms_trigger' ||
     node.type === 'gmail_action' ||
     node.type === 'google_sheets_action' ||
     node.type === 'google_drive_action' ||
     node.type === 'google_calendar_action';
+
+  const hasSavedGoogleCred = credentials.some((c) => c.type === 'oauth2' || (node.type === 'gmail_action' && c.type === 'smtp'));
+  const googleConnected = hasWorkspaceToken || hasSavedGoogleCred;
+
+  const buildGoogleHeaders = (): Record<string, string> => {
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    const wsToken = getWorkspaceAccessToken();
+    if (wsToken) headers['x-workspace-token'] = `Bearer ${wsToken}`;
+    return headers;
+  };
+
+  const handleLoadGoogleForms = async () => {
+    setLoadingForms(true);
+    setFormsError(null);
+    setFormsStatusMsg(null);
+    try {
+      const qs = new URLSearchParams({ ownerId });
+      if (node.credentialId) qs.set('credentialId', node.credentialId);
+      const res = await fetch(`/api/google/forms?${qs.toString()}`, {
+        headers: buildGoogleHeaders(),
+      });
+      const data = (await res.json()) as {
+        forms?: Array<{ id: string; name: string; modifiedTime?: string }>;
+        error?: string;
+      };
+      if (!res.ok) throw new Error(data.error || 'Failed to load Google Forms.');
+      setGoogleFormsList(data.forms || []);
+      setFormsStatusMsg(
+        data.forms && data.forms.length > 0
+          ? `Loaded ${data.forms.length} Google Form(s) from your Drive.`
+          : 'No Google Forms found in this Google Account yet.'
+      );
+    } catch (err) {
+      setFormsError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setLoadingForms(false);
+    }
+  };
+
+  const handleLoadFormSchema = async (targetFormId: string, selectedTitle?: string) => {
+    const cleanId = targetFormId.trim();
+    if (!cleanId) return;
+    setFormsError(null);
+    try {
+      const qs = new URLSearchParams({ ownerId });
+      if (node.credentialId) qs.set('credentialId', node.credentialId);
+      const res = await fetch(`/api/google/forms/${encodeURIComponent(cleanId)}/schema?${qs.toString()}`, {
+        headers: buildGoogleHeaders(),
+      });
+      const data = (await res.json()) as {
+        schema?: { title: string; questionMap: Record<string, string>; questions: Array<{ questionId: string; title: string }> };
+        error?: string;
+      };
+      if (!res.ok || !data.schema) throw new Error(data.error || 'Failed to inspect form questions.');
+      onUpdateNode({
+        ...node,
+        config: {
+          ...cfg,
+          formId: cleanId,
+          formTitle: data.schema.title || selectedTitle || String(cfg.formTitle || ''),
+          questionMap: data.schema.questionMap,
+        },
+      });
+      setFormsStatusMsg(`Mapped ${data.schema.questions.length} question field(s) from "${data.schema.title}".`);
+    } catch (err) {
+      setFormsError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleFetchTestSubmission = async () => {
+    setFetchingFormTest(true);
+    setFormsError(null);
+    setFormsStatusMsg(null);
+    try {
+      const targetId = String(cfg.formId || '').trim() || 'demo';
+      const res = await fetch(`/api/google/forms/${encodeURIComponent(targetId)}/fetch-test`, {
+        method: 'POST',
+        headers: buildGoogleHeaders(),
+        body: JSON.stringify({ ownerId, credentialId: node.credentialId }),
+      });
+      const data = (await res.json()) as {
+        source?: string;
+        totalResponses?: number;
+        schema?: { title: string; questionMap: Record<string, string> };
+        submission?: Record<string, unknown>;
+        error?: string;
+      };
+      if (!res.ok || !data.submission) throw new Error(data.error || 'Failed to fetch test submission.');
+
+      onUpdateNode({
+        ...node,
+        config: {
+          ...cfg,
+          ...(data.schema?.title ? { formTitle: data.schema.title } : {}),
+          ...(data.schema?.questionMap ? { questionMap: data.schema.questionMap } : {}),
+          sampleSubmission: data.submission,
+        },
+      });
+
+      const nowIso = new Date().toISOString();
+      onInjectNodeLog?.({
+        nodeId: node.id,
+        nodeLabel: node.label,
+        nodeType: node.type,
+        status: 'success',
+        startedAt: nowIso,
+        finishedAt: nowIso,
+        durationMs: 12,
+        inputItems: [{ json: {} }],
+        outputItems: [{ json: data.submission, pairedItem: { item: 0, input: 0 } }],
+      });
+
+      setFormsStatusMsg(
+        data.source === 'live_google_form'
+          ? `Pulled latest real submission (${data.totalResponses} total responses). Downstream fields are ready to drag.`
+          : data.source === 'sample_from_live_schema'
+            ? 'Form connected (0 live responses yet) — generated test submission from your real form questions.'
+            : 'Loaded sample form submission for instant pipeline testing. Connect Google to pull live responses.'
+      );
+    } catch (err) {
+      setFormsError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setFetchingFormTest(false);
+    }
+  };
 
   return (
     <div
@@ -467,22 +605,26 @@ export function NodeInspectorDrawer({
             <div className="p-3 rounded-lg bg-[#131926] border border-[#232D42] flex items-center justify-between gap-3">
               <div>
                 <div className="text-xs font-semibold text-[#E6EDF7]">
-                  {hasWorkspaceToken ? 'Google Workspace Connected' : 'Google Workspace Sign-In Required'}
+                  {googleConnected ? 'Google Credentials Ready' : 'Connect Google Account'}
                 </div>
                 <div className="text-[11px] text-slate-400 mt-0.5">
-                  {hasWorkspaceToken
-                    ? 'Active OAuth session ready for Gmail, Sheets, Drive, and Calendar.'
-                    : 'Sign in with Google to authorize live Workspace actions.'}
+                  {googleConnected
+                    ? 'Ready for live Google Forms, Gmail, Sheets, Drive, and Calendar execution.'
+                    : node.type === 'gmail_action'
+                      ? 'Sign in with Google OAuth 2.0 or save a Gmail App Password in Credentials Manager.'
+                      : 'Sign in with Google in Credentials Manager to authorize live Workspace actions.'}
                 </div>
               </div>
-              {!hasWorkspaceToken && (
-                <button
-                  onClick={onOpenAuth}
-                  className="px-3 py-1.5 rounded-md bg-[#00E5FF] text-[#0B0F17] text-xs font-semibold whitespace-nowrap shrink-0"
-                >
-                  Connect Google
-                </button>
-              )}
+              <button
+                onClick={onOpenVault}
+                className={`px-3 py-1.5 rounded-md text-xs font-semibold whitespace-nowrap shrink-0 ${
+                  googleConnected
+                    ? 'bg-[#172033] border border-[#2B3B5A] text-emerald-300 hover:border-[#00E5FF]'
+                    : 'bg-[#00E5FF] text-[#0B0F17] hover:bg-[#33ECFF]'
+                }`}
+              >
+                {googleConnected ? 'Credentials' : 'Connect Google'}
+              </button>
             </div>
           )}
 
@@ -657,6 +799,142 @@ export function NodeInspectorDrawer({
                   Toggle the workflow Active in the top bar to arm this server-side cron job.
                 </p>
               </div>
+            </div>
+          )}
+
+          {node.type === 'google_forms_trigger' && (
+            <div className="space-y-3.5">
+              <div className="p-3 rounded-lg bg-[#0B0F17] border border-[#7C3AED]/35 space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-semibold text-[#E6EDF7]">Google Form Selection</span>
+                  <button
+                    type="button"
+                    onClick={handleLoadGoogleForms}
+                    disabled={loadingForms}
+                    className="h-7 px-2.5 rounded bg-[#172033] border border-[#2B3B5A] hover:border-[#00E5FF] text-[11px] font-medium text-[#00E5FF] inline-flex items-center gap-1.5"
+                  >
+                    <RefreshCw className={`w-3 h-3 ${loadingForms ? 'animate-spin' : ''}`} />
+                    <span>{loadingForms ? 'Loading...' : 'Load My Forms'}</span>
+                  </button>
+                </div>
+
+                {googleFormsList.length > 0 && (
+                  <div className="space-y-1">
+                    <label className="text-[11px] text-slate-400">Pick from your Google Drive Forms</label>
+                    <select
+                      value={String(cfg.formId || '')}
+                      onChange={(e) => {
+                        const chosen = googleFormsList.find((f) => f.id === e.target.value);
+                        setConfigField('formId', e.target.value);
+                        if (chosen) {
+                          void handleLoadFormSchema(chosen.id, chosen.name);
+                        }
+                      }}
+                      className="w-full h-9 px-2.5 rounded-md bg-[#131926] border border-[#232D42] text-xs text-[#E6EDF7]"
+                    >
+                      <option value="">-- Select a Google Form --</option>
+                      {googleFormsList.map((f) => (
+                        <option key={f.id} value={f.id}>
+                          {f.name}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                )}
+
+                <div className="grid grid-cols-3 gap-2">
+                  <div className="col-span-2 space-y-1">
+                    <label className="text-[11px] text-slate-400">Google Form ID</label>
+                    <input
+                      value={String(cfg.formId || '')}
+                      onChange={(e) => setConfigField('formId', e.target.value)}
+                      placeholder="1FAIpQLSc... (or leave blank for Demo sample)"
+                      className="w-full h-9 px-2.5 rounded-md bg-[#131926] border border-[#232D42] text-xs font-mono text-[#E6EDF7] focus:outline-none focus:border-[#00E5FF]"
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <label className="text-[11px] text-slate-400">Poll Interval</label>
+                    <select
+                      value={Number(cfg.pollIntervalSeconds || 60)}
+                      onChange={(e) => setConfigField('pollIntervalSeconds', Number(e.target.value))}
+                      className="w-full h-9 px-2 rounded-md bg-[#131926] border border-[#232D42] text-xs text-[#E6EDF7]"
+                    >
+                      <option value={15}>Every 15s</option>
+                      <option value={30}>Every 30s</option>
+                      <option value={60}>Every 1 min</option>
+                      <option value={300}>Every 5 min</option>
+                    </select>
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2 pt-1">
+                  <button
+                    type="button"
+                    onClick={handleFetchTestSubmission}
+                    disabled={fetchingFormTest}
+                    className="h-8 px-3 rounded-md bg-[#7C3AED] hover:bg-[#8B5CF6] disabled:opacity-60 text-white text-xs font-semibold inline-flex items-center gap-1.5 transition-colors"
+                  >
+                    {fetchingFormTest ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <Play className="w-3.5 h-3.5 fill-current" />
+                    )}
+                    <span>{fetchingFormTest ? 'Fetching...' : 'Fetch Test Submission'}</span>
+                  </button>
+                  {Boolean(cfg.formId) && (
+                    <button
+                      type="button"
+                      onClick={() => void handleLoadFormSchema(String(cfg.formId || ''))}
+                      className="h-8 px-2.5 rounded-md bg-[#131926] border border-[#232D42] hover:border-[#00E5FF] text-xs text-slate-200"
+                    >
+                      Sync Question Map
+                    </button>
+                  )}
+                </div>
+
+                {formsError && (
+                  <div className="p-2 rounded bg-red-500/10 border border-red-500/30 text-[11px] text-red-300">
+                    {formsError}
+                  </div>
+                )}
+                {formsStatusMsg && (
+                  <div className="p-2 rounded bg-emerald-500/10 border border-emerald-500/30 text-[11px] text-emerald-300">
+                    {formsStatusMsg}
+                  </div>
+                )}
+              </div>
+
+              {/* Mapped Form Questions */}
+              {Boolean(
+                cfg.questionMap &&
+                  typeof cfg.questionMap === 'object' &&
+                  Object.keys(cfg.questionMap as Record<string, string>).length > 0
+              ) && (
+                <div className="p-3 rounded-lg bg-[#131926] border border-[#1E2738] space-y-2">
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-medium text-slate-300">
+                      Mapped Question Fields ({Object.keys(cfg.questionMap as Record<string, string>).length})
+                    </span>
+                    <span className="text-[10.5px] font-mono text-slate-500">
+                      {String(cfg.formTitle || 'Google Form')}
+                    </span>
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {Object.entries(cfg.questionMap as Record<string, string>).map(([qId, label]) => (
+                      <span
+                        key={qId}
+                        className="px-2 py-0.5 rounded bg-[#0B0F17] border border-[#232D42] text-[11px] font-mono text-[#00E5FF]"
+                        title={`Google Form Question ID: ${qId}`}
+                      >
+                        {label}
+                      </span>
+                    ))}
+                  </div>
+                  <p className="text-[11px] text-slate-400">
+                    Toggle the workflow <span className="text-emerald-400 font-medium">Active</span> in the top bar to continuously poll new responses with deduplication cursor tracking.
+                  </p>
+                </div>
+              )}
             </div>
           )}
 
@@ -1071,26 +1349,29 @@ export function NodeInspectorDrawer({
               <div className="space-y-1">
                 <label className="text-xs font-medium text-slate-300">Operation</label>
                 <select
-                  value={String(cfg.operation || 'search')}
+                  value={String(cfg.operation || 'send')}
                   onChange={(e) => setConfigField('operation', e.target.value)}
                   className="w-full h-9 px-2.5 rounded-md bg-[#0B0F17] border border-[#232D42] text-xs text-[#E6EDF7]"
                 >
-                  <option value="search">Search Inbox Messages</option>
-                  <option value="send">Send Email (Requires Confirmation)</option>
+                  <option value="send">Send Email (OAuth2 or Gmail App Password)</option>
+                  <option value="search">Get Many Messages (Gmail Search)</option>
+                  <option value="reply">Reply to Thread</option>
                 </select>
               </div>
-              {String(cfg.operation || 'search') === 'search' ? (
+              {String(cfg.operation || 'send') === 'search' ? (
                 <div className="grid grid-cols-3 gap-2 items-start">
                   <div className="col-span-2">
                     <ExpressionField
                       value={String(cfg.query || 'is:unread')}
                       onChange={(val) => setConfigField('query', val)}
                       previewCtx={previewCtx}
-                      placeholder="Gmail query (e.g. is:unread)"
+                      placeholder="Gmail query (e.g. is:unread from:alerts)"
                     />
                   </div>
                   <input
                     type="number"
+                    min={1}
+                    max={25}
                     value={Number(cfg.maxResults || 5)}
                     onChange={(e) => setConfigField('maxResults', Number(e.target.value))}
                     className="h-9 px-2.5 rounded-md bg-[#0B0F17] border border-[#232D42] text-xs font-mono text-[#E6EDF7]"
@@ -1098,26 +1379,90 @@ export function NodeInspectorDrawer({
                 </div>
               ) : (
                 <div className="space-y-2.5">
-                  <ExpressionField
-                    value={String(cfg.to || '')}
-                    onChange={(val) => setConfigField('to', val)}
-                    previewCtx={previewCtx}
-                    placeholder="Recipient ({{ $json.email }})"
-                  />
-                  <ExpressionField
-                    value={String(cfg.subject || '')}
-                    onChange={(val) => setConfigField('subject', val)}
-                    previewCtx={previewCtx}
-                    placeholder="Subject"
-                  />
-                  <ExpressionField
-                    multiline
-                    rows={4}
-                    value={String(cfg.body || '')}
-                    onChange={(val) => setConfigField('body', val)}
-                    previewCtx={previewCtx}
-                    placeholder="Email body text..."
-                  />
+                  <div className="space-y-1">
+                    <label className="text-[11px] text-slate-400">To</label>
+                    <ExpressionField
+                      value={String(cfg.to || '')}
+                      onChange={(val) => setConfigField('to', val)}
+                      previewCtx={previewCtx}
+                      placeholder='{{ $json["Email Address"] }}'
+                    />
+                  </div>
+                  <div className="grid grid-cols-2 gap-2">
+                    <div className="space-y-1">
+                      <label className="text-[11px] text-slate-400">CC (Optional)</label>
+                      <ExpressionField
+                        value={String(cfg.cc || '')}
+                        onChange={(val) => setConfigField('cc', val)}
+                        previewCtx={previewCtx}
+                        placeholder="team@company.com"
+                      />
+                    </div>
+                    <div className="space-y-1">
+                      <label className="text-[11px] text-slate-400">BCC (Optional)</label>
+                      <ExpressionField
+                        value={String(cfg.bcc || '')}
+                        onChange={(val) => setConfigField('bcc', val)}
+                        previewCtx={previewCtx}
+                        placeholder="archive@company.com"
+                      />
+                    </div>
+                  </div>
+                  {String(cfg.operation) === 'reply' && (
+                    <div className="grid grid-cols-2 gap-2">
+                      <div className="space-y-1">
+                        <label className="text-[11px] text-slate-400">Gmail Thread ID</label>
+                        <ExpressionField
+                          value={String(cfg.threadId || '')}
+                          onChange={(val) => setConfigField('threadId', val)}
+                          previewCtx={previewCtx}
+                          placeholder="{{ $json.threadId }}"
+                        />
+                      </div>
+                      <div className="space-y-1">
+                        <label className="text-[11px] text-slate-400">In-Reply-To Message-ID</label>
+                        <ExpressionField
+                          value={String(cfg.inReplyTo || '')}
+                          onChange={(val) => setConfigField('inReplyTo', val)}
+                          previewCtx={previewCtx}
+                          placeholder="{{ $json.messageIdHeader }}"
+                        />
+                      </div>
+                    </div>
+                  )}
+                  <div className="grid grid-cols-3 gap-2 items-start">
+                    <div className="col-span-2 space-y-1">
+                      <label className="text-[11px] text-slate-400">Subject</label>
+                      <ExpressionField
+                        value={String(cfg.subject || '')}
+                        onChange={(val) => setConfigField('subject', val)}
+                        previewCtx={previewCtx}
+                        placeholder='Welcome, {{ $json["Full Name"] }}!'
+                      />
+                    </div>
+                    <div className="space-y-1">
+                      <label className="text-[11px] text-slate-400">Body Format</label>
+                      <select
+                        value={String(cfg.bodyType || 'html')}
+                        onChange={(e) => setConfigField('bodyType', e.target.value)}
+                        className="w-full h-9 px-2 rounded-md bg-[#0B0F17] border border-[#232D42] text-xs text-[#E6EDF7]"
+                      >
+                        <option value="html">HTML</option>
+                        <option value="text">Plain Text</option>
+                      </select>
+                    </div>
+                  </div>
+                  <div className="space-y-1">
+                    <label className="text-[11px] text-slate-400">Email Body (Supports Expressions)</label>
+                    <ExpressionField
+                      multiline
+                      rows={5}
+                      value={String(cfg.body || '')}
+                      onChange={(val) => setConfigField('body', val)}
+                      previewCtx={previewCtx}
+                      placeholder="Email HTML or plain text body..."
+                    />
+                  </div>
                 </div>
               )}
             </div>
@@ -1128,12 +1473,12 @@ export function NodeInspectorDrawer({
               <div className="space-y-1">
                 <label className="text-xs font-medium text-slate-300">Operation</label>
                 <select
-                  value={String(cfg.operation || 'read')}
+                  value={String(cfg.operation || 'append')}
                   onChange={(e) => setConfigField('operation', e.target.value)}
                   className="w-full h-9 px-2.5 rounded-md bg-[#0B0F17] border border-[#232D42] text-xs text-[#E6EDF7]"
                 >
-                  <option value="read">Read Range</option>
-                  <option value="append">Append Rows (Requires Confirmation)</option>
+                  <option value="append">Append Row (sheets.spreadsheets.values.append)</option>
+                  <option value="read">Get Rows (sheets.spreadsheets.values.get)</option>
                 </select>
               </div>
               <ExpressionField
@@ -1143,18 +1488,18 @@ export function NodeInspectorDrawer({
                 placeholder="Spreadsheet ID (from docs.google.com/spreadsheets/d/<ID>)"
               />
               <ExpressionField
-                value={String(cfg.range || 'A1:F20')}
+                value={String(cfg.range || 'A1')}
                 onChange={(val) => setConfigField('range', val)}
                 previewCtx={previewCtx}
-                placeholder="Cell range (e.g. A1:F20)"
+                placeholder="Cell range (e.g. A1 or Sheet1!A1:E50)"
               />
-              {String(cfg.operation) === 'append' && (
+              {String(cfg.operation || 'append') === 'append' && (
                 <div className="space-y-1">
-                  <label className="text-xs font-medium text-slate-300">Row Values 2D JSON Array</label>
+                  <label className="text-xs font-medium text-slate-300">Row Values (2D JSON Array with Expressions)</label>
                   <div className="border border-[#232D42] rounded-md overflow-hidden">
                     <CodeMirror
                       value={String(cfg.valuesJson || '[[]]')}
-                      height="90px"
+                      height="95px"
                       theme={oneDark}
                       extensions={[json()]}
                       onChange={(val) => setConfigField('valuesJson', val)}

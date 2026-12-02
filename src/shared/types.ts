@@ -4,6 +4,7 @@ export type WorkflowNodeType =
   | 'manual_trigger'
   | 'webhook_trigger'
   | 'schedule_trigger'
+  | 'google_forms_trigger'
   | 'chat_trigger'
   | 'mcp_server_trigger'
   | 'if_condition'

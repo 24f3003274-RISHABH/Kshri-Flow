@@ -18,6 +18,20 @@ import {
   type AgentToolBinding,
 } from './geminiService';
 import { discoverExternalMcpTools, invokeExternalMcpTool } from './mcpEngine';
+import {
+  appendGoogleSheetRows,
+  buildMimeMessage,
+  createGoogleCalendarEvent,
+  createGoogleDriveTextFile,
+  fetchGoogleFormResponses,
+  listGmailMessages,
+  listGoogleCalendarEvents,
+  listGoogleDriveFiles,
+  readGoogleSheetRows,
+  resolveGoogleAuth,
+  sendGmailMessage,
+  sendGmailViaAppPassword,
+} from './googleWorkspace';
 
 export interface NodeExecutionContext {
   workflow: WorkflowGraph;
@@ -26,6 +40,7 @@ export interface NodeExecutionContext {
   lineageById?: Record<string, NodeLineageRecord>;
   parentNodeId?: string;
   workspaceAccessToken?: string;
+  demoDryRun?: boolean;
 }
 
 export interface NodeExecutionOutcome {
@@ -215,6 +230,62 @@ export async function executeWorkflowNode(
               triggeredBy: 'schedule_cron',
               cronExpression: cfg.cronExpression || '*/15 * * * *',
               triggeredAt: new Date().toISOString(),
+            },
+            pairedItem: { item: 0, input: 0 },
+          },
+        ],
+      };
+    }
+
+    case 'google_forms_trigger': {
+      // 1. If triggered by background poller or explicit triggerPayload, pass payload directly
+      if (inputItems.length > 0 && Object.keys(inputItems[0].json || {}).length > 0) {
+        return {
+          items: inputItems.map((it, idx) => ({
+            ...it,
+            pairedItem: { item: idx, input: 0 },
+          })),
+        };
+      }
+
+      // 2. If a real Form ID + Google OAuth auth are available (and not explicitly demoDryRun), pull latest real response
+      const formId = String(cfg.formId || '').trim();
+      if (formId && !ctx.demoDryRun) {
+        const auth = await resolveGoogleAuth({
+          ownerId: ctx.ownerId,
+          credentialId: node.credentialId,
+          workspaceAccessToken: ctx.workspaceAccessToken,
+        });
+        if (auth && auth.mode === 'oauth2') {
+          const { submissions } = await fetchGoogleFormResponses(auth.client, formId);
+          if (submissions.length > 0) {
+            const latest = submissions[submissions.length - 1];
+            return {
+              items: [{ json: latest.fields, pairedItem: { item: 0, input: 0 } }],
+            };
+          }
+        }
+      }
+
+      // 3. Fallback to configured sample submission (e.g. from "Fetch Test Submission" or Hero Demo)
+      const sample =
+        cfg.sampleSubmission && typeof cfg.sampleSubmission === 'object'
+          ? (cfg.sampleSubmission as Record<string, unknown>)
+          : {
+              'Response ID': `resp_${crypto.randomBytes(5).toString('hex')}`,
+              'Submitted At': new Date().toISOString(),
+              'Form Title': String(cfg.formTitle || 'Product Launch Early Access Registration'),
+              'Full Name': 'Aarav Sharma',
+              'Email Address': 'aarav.sharma@vertexcloud.io',
+              Company: 'Vertex Cloud Labs',
+              'Primary Use Case': 'Automate onboarding emails and CRM lead logging',
+            };
+      return {
+        items: [
+          {
+            json: {
+              ...sample,
+              'Submitted At': sample['Submitted At'] || new Date().toISOString(),
             },
             pairedItem: { item: 0, input: 0 },
           },
@@ -535,115 +606,191 @@ export async function executeWorkflowNode(
     }
 
     case 'gmail_action': {
-      const token = ctx.workspaceAccessToken;
-      if (!token) {
-        throw new Error('Google Workspace sign-in required. Connect Google Workspace in the top bar to run Gmail nodes.');
-      }
-      const operation = String(cfg.operation || 'search');
+      const auth = await resolveGoogleAuth({
+        ownerId: ctx.ownerId,
+        credentialId: node.credentialId,
+        workspaceAccessToken: ctx.workspaceAccessToken,
+        allowSmtpFallback: true,
+      });
+      const operation = String(cfg.operation || 'send');
       const out: ExecutionItem[] = [];
+
+      if (!auth && !ctx.demoDryRun) {
+        throw new Error(
+          'Google Account or Google App Password required. Open Credentials Manager to sign in with Google or add a Gmail App Password.'
+        );
+      }
 
       for (let idx = 0; idx < items.length; idx++) {
         const item = items[idx];
         const exprCtx = buildExprContext(item, idx, items, ctx, node.id);
-        if (operation === 'send') {
-          const to = String(evaluateExpressionString(String(cfg.to || ''), exprCtx));
-          const subject = String(evaluateExpressionString(String(cfg.subject || ''), exprCtx));
-          const bodyText = String(evaluateExpressionString(String(cfg.body || ''), exprCtx));
-          const rawMessage = [`To: ${to}`, `Subject: ${subject}`, 'Content-Type: text/plain; charset=utf-8', '', bodyText].join('\r\n');
-          const encoded = Buffer.from(rawMessage, 'utf8').toString('base64url');
-          const res = await fetch('https://gmail.googleapis.com/gmail/v1/users/me/messages/send', {
-            method: 'POST',
-            headers: {
-              Authorization: `Bearer ${token}`,
-              'Content-Type': 'application/json',
-            },
-            body: JSON.stringify({ raw: encoded }),
-          });
-          const data = (await res.json()) as Record<string, unknown>;
-          if (!res.ok) throw new Error(`Gmail API error (${res.status}): ${JSON.stringify(data)}`);
-          out.push({
-            json: { sent: true, to, subject, messageId: data.id, threadId: data.threadId },
-            pairedItem: { item: idx, input: 0 },
-          });
+
+        if (operation === 'send' || operation === 'reply') {
+          const to = String(evaluateExpressionString(String(cfg.to || ''), exprCtx)).trim();
+          const cc = String(evaluateExpressionString(String(cfg.cc || ''), exprCtx)).trim();
+          const bcc = String(evaluateExpressionString(String(cfg.bcc || ''), exprCtx)).trim();
+          const subject = String(evaluateExpressionString(String(cfg.subject || ''), exprCtx)).trim();
+          const body = String(evaluateExpressionString(String(cfg.body || ''), exprCtx));
+          const bodyType = String(cfg.bodyType || 'html') === 'text' ? 'text' : 'html';
+          const threadId =
+            operation === 'reply'
+              ? String(evaluateExpressionString(String(cfg.threadId || ''), exprCtx)).trim()
+              : '';
+          const inReplyTo =
+            operation === 'reply'
+              ? String(evaluateExpressionString(String(cfg.inReplyTo || ''), exprCtx)).trim()
+              : '';
+
+          if (!auth && ctx.demoDryRun) {
+            const built = buildMimeMessage({
+              to: to || 'demo@example.com',
+              cc: cc || undefined,
+              bcc: bcc || undefined,
+              subject: subject || 'Confirmation',
+              body,
+              bodyType,
+              inReplyTo: inReplyTo || undefined,
+              references: inReplyTo || undefined,
+            });
+            out.push({
+              json: {
+                sent: false,
+                mode: 'demo_preview',
+                operation,
+                requiresConnection:
+                  'Connect Google Account or Google App Password in Credentials Manager to send live emails.',
+                to,
+                ...(cc ? { cc } : {}),
+                ...(bcc ? { bcc } : {}),
+                subject,
+                bodyType,
+                body,
+                mimeBytes: built.mimeBytes,
+                mimeHeaders: built.headers,
+              },
+              pairedItem: { item: idx, input: 0 },
+            });
+            continue;
+          }
+
+          if (auth!.mode === 'smtp_app_password') {
+            const res = await sendGmailViaAppPassword(auth!.smtp, {
+              to,
+              cc: cc || undefined,
+              bcc: bcc || undefined,
+              subject,
+              body,
+              bodyType,
+              inReplyTo: inReplyTo || undefined,
+              references: inReplyTo || undefined,
+            });
+            out.push({ json: res, pairedItem: { item: idx, input: 0 } });
+          } else {
+            const res = await sendGmailMessage(auth!.client, {
+              to,
+              cc: cc || undefined,
+              bcc: bcc || undefined,
+              subject,
+              body,
+              bodyType,
+              threadId: threadId || undefined,
+              inReplyTo: inReplyTo || undefined,
+              references: inReplyTo || undefined,
+            });
+            out.push({ json: res, pairedItem: { item: idx, input: 0 } });
+          }
         } else {
+          // Get Many Messages
+          if (!auth || auth.mode !== 'oauth2') {
+            throw new Error(
+              'Reading Gmail messages requires a Google OAuth 2.0 account (SMTP App Password is send-only).'
+            );
+          }
           const query = String(evaluateExpressionString(String(cfg.query || 'is:unread'), exprCtx));
           const maxResults = Math.min(Number(cfg.maxResults || 5), 25);
-          const url = new URL('https://gmail.googleapis.com/gmail/v1/users/me/messages');
-          url.searchParams.set('q', query);
-          url.searchParams.set('maxResults', String(maxResults));
-          const res = await fetch(url.toString(), {
-            headers: { Authorization: `Bearer ${token}` },
-          });
-          const data = (await res.json()) as Record<string, unknown>;
-          if (!res.ok) throw new Error(`Gmail API error (${res.status}): ${JSON.stringify(data)}`);
-          out.push({
-            json: { query, resultSizeEstimate: data.resultSizeEstimate, messages: data.messages || [] },
-            pairedItem: { item: idx, input: 0 },
-          });
+          const res = await listGmailMessages(auth.client, { query, maxResults });
+          out.push({ json: res, pairedItem: { item: idx, input: 0 } });
         }
       }
       return { items: out };
     }
 
     case 'google_sheets_action': {
-      const token = ctx.workspaceAccessToken;
-      if (!token) {
-        throw new Error('Google Workspace sign-in required. Connect Google Workspace in the top bar to run Google Sheets nodes.');
-      }
-      const operation = String(cfg.operation || 'read');
+      const auth = await resolveGoogleAuth({
+        ownerId: ctx.ownerId,
+        credentialId: node.credentialId,
+        workspaceAccessToken: ctx.workspaceAccessToken,
+      });
+      const operation = String(cfg.operation || 'append');
       const out: ExecutionItem[] = [];
+
+      if ((!auth || auth.mode !== 'oauth2') && !ctx.demoDryRun) {
+        throw new Error(
+          'Google Account OAuth required. Open Credentials Manager to sign in with Google for Google Sheets.'
+        );
+      }
 
       for (let idx = 0; idx < items.length; idx++) {
         const item = items[idx];
         const exprCtx = buildExprContext(item, idx, items, ctx, node.id);
         const spreadsheetId = String(evaluateExpressionString(String(cfg.spreadsheetId || ''), exprCtx)).trim();
-        const range = String(evaluateExpressionString(String(cfg.range || 'A1:F20'), exprCtx)).trim();
-        if (!spreadsheetId) {
-          throw new Error('Google Sheets Spreadsheet ID is required.');
-        }
+        const range = String(evaluateExpressionString(String(cfg.range || 'A1'), exprCtx)).trim();
 
         if (operation === 'append') {
           const rawVals = typeof cfg.valuesJson === 'string' ? JSON.parse(cfg.valuesJson) : [[]];
-          const values = resolveExpressionsDeep(rawVals, exprCtx);
-          const res = await fetch(
-            `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(spreadsheetId)}/values/${encodeURIComponent(range)}:append?valueInputOption=USER_ENTERED`,
-            {
-              method: 'POST',
-              headers: {
-                Authorization: `Bearer ${token}`,
-                'Content-Type': 'application/json',
+          const values = resolveExpressionsDeep(rawVals, exprCtx) as unknown[][];
+
+          if ((!auth || auth.mode !== 'oauth2' || !spreadsheetId) && ctx.demoDryRun) {
+            out.push({
+              json: {
+                appended: false,
+                mode: 'demo_preview',
+                requiresConnection:
+                  !auth || auth.mode !== 'oauth2'
+                    ? 'Connect Google Account in Credentials Manager to append rows live.'
+                    : 'Paste a Google Spreadsheet ID in node parameters to append rows live.',
+                spreadsheetId: spreadsheetId || '(not configured)',
+                range,
+                values,
               },
-              body: JSON.stringify({ values }),
-            }
-          );
-          const data = (await res.json()) as Record<string, unknown>;
-          if (!res.ok) throw new Error(`Google Sheets API error (${res.status}): ${JSON.stringify(data)}`);
-          out.push({
-            json: { appended: true, spreadsheetId, updates: data.updates },
-            pairedItem: { item: idx, input: 0 },
+              pairedItem: { item: idx, input: 0 },
+            });
+            continue;
+          }
+
+          if (!auth || auth.mode !== 'oauth2') {
+            throw new Error(
+              'Google Account OAuth required. Open Credentials Manager to sign in with Google for Google Sheets.'
+            );
+          }
+
+          const res = await appendGoogleSheetRows(auth.client, {
+            spreadsheetId,
+            range,
+            values,
           });
+          out.push({ json: res, pairedItem: { item: idx, input: 0 } });
         } else {
-          const res = await fetch(
-            `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(spreadsheetId)}/values/${encodeURIComponent(range)}`,
-            {
-              headers: { Authorization: `Bearer ${token}` },
-            }
-          );
-          const data = (await res.json()) as Record<string, unknown>;
-          if (!res.ok) throw new Error(`Google Sheets API error (${res.status}): ${JSON.stringify(data)}`);
-          out.push({
-            json: { spreadsheetId, range: data.range, rows: data.values || [] },
-            pairedItem: { item: idx, input: 0 },
-          });
+          if (!auth || auth.mode !== 'oauth2') {
+            throw new Error('Google Account OAuth required to read Google Sheets.');
+          }
+          const res = await readGoogleSheetRows(auth.client, { spreadsheetId, range });
+          out.push({ json: res, pairedItem: { item: idx, input: 0 } });
         }
       }
       return { items: out };
     }
 
     case 'google_drive_action': {
-      const token = ctx.workspaceAccessToken;
-      if (!token) {
-        throw new Error('Google Workspace sign-in required. Connect Google Workspace in the top bar to run Google Drive nodes.');
+      const auth = await resolveGoogleAuth({
+        ownerId: ctx.ownerId,
+        credentialId: node.credentialId,
+        workspaceAccessToken: ctx.workspaceAccessToken,
+      });
+      if (!auth || auth.mode !== 'oauth2') {
+        throw new Error(
+          'Google Workspace sign-in required. Connect Google Account in Credentials Manager to run Google Drive nodes.'
+        );
       }
       const operation = String(cfg.operation || 'list');
       const out: ExecutionItem[] = [];
@@ -654,55 +801,31 @@ export async function executeWorkflowNode(
         if (operation === 'create') {
           const fileName = String(evaluateExpressionString(String(cfg.fileName || 'kshri-flow-output.txt'), exprCtx));
           const fileContent = String(evaluateExpressionString(String(cfg.fileContent || ''), exprCtx));
-          const boundary = 'kshri_flow_multipart_boundary';
-          const multipartBody = [
-            `--${boundary}`,
-            'Content-Type: application/json; charset=UTF-8',
-            '',
-            JSON.stringify({ name: fileName, mimeType: 'text/plain' }),
-            `--${boundary}`,
-            'Content-Type: text/plain; charset=UTF-8',
-            '',
-            fileContent,
-            `--${boundary}--`,
-          ].join('\r\n');
-
-          const res = await fetch('https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart', {
-            method: 'POST',
-            headers: {
-              Authorization: `Bearer ${token}`,
-              'Content-Type': `multipart/related; boundary=${boundary}`,
-            },
-            body: multipartBody,
-          });
-          const data = (await res.json()) as Record<string, unknown>;
-          if (!res.ok) throw new Error(`Google Drive API error (${res.status}): ${JSON.stringify(data)}`);
-          out.push({ json: { created: true, file: data }, pairedItem: { item: idx, input: 0 } });
+          const res = await createGoogleDriveTextFile(auth.client, { fileName, fileContent });
+          out.push({ json: res, pairedItem: { item: idx, input: 0 } });
         } else {
           const q = String(evaluateExpressionString(String(cfg.query || 'trashed = false'), exprCtx));
           const pageSize = Math.min(Number(cfg.pageSize || 10), 50);
-          const url = new URL('https://www.googleapis.com/drive/v3/files');
-          url.searchParams.set('q', q);
-          url.searchParams.set('pageSize', String(pageSize));
-          url.searchParams.set('fields', 'files(id,name,mimeType,modifiedTime,webViewLink)');
-          const res = await fetch(url.toString(), {
-            headers: { Authorization: `Bearer ${token}` },
-          });
-          const data = (await res.json()) as Record<string, unknown>;
-          if (!res.ok) throw new Error(`Google Drive API error (${res.status}): ${JSON.stringify(data)}`);
-          out.push({ json: { files: data.files || [] }, pairedItem: { item: idx, input: 0 } });
+          const res = await listGoogleDriveFiles(auth.client, { query: q, pageSize });
+          out.push({ json: res, pairedItem: { item: idx, input: 0 } });
         }
       }
       return { items: out };
     }
 
     case 'google_calendar_action': {
-      const token = ctx.workspaceAccessToken;
-      if (!token) {
-        throw new Error('Google Workspace sign-in required. Connect Google Workspace in the top bar to run Google Calendar nodes.');
+      const auth = await resolveGoogleAuth({
+        ownerId: ctx.ownerId,
+        credentialId: node.credentialId,
+        workspaceAccessToken: ctx.workspaceAccessToken,
+      });
+      if (!auth || auth.mode !== 'oauth2') {
+        throw new Error(
+          'Google Workspace sign-in required. Connect Google Account in Credentials Manager to run Google Calendar nodes.'
+        );
       }
       const operation = String(cfg.operation || 'list');
-      const calendarId = encodeURIComponent(String(cfg.calendarId || 'primary'));
+      const calendarId = String(cfg.calendarId || 'primary');
       const out: ExecutionItem[] = [];
 
       for (let idx = 0; idx < items.length; idx++) {
@@ -712,41 +835,19 @@ export async function executeWorkflowNode(
           const summary = String(evaluateExpressionString(String(cfg.summary || 'Kshri Flow Event'), exprCtx));
           const description = String(evaluateExpressionString(String(cfg.description || ''), exprCtx));
           const startIso = String(evaluateExpressionString(String(cfg.startIso || new Date().toISOString()), exprCtx));
-          const startDate = new Date(startIso);
-          const durationMin = Math.max(5, Number(cfg.durationMinutes || 30));
-          const endDate = new Date(startDate.getTime() + durationMin * 60000);
-          const res = await fetch(`https://www.googleapis.com/calendar/v3/calendars/${calendarId}/events`, {
-            method: 'POST',
-            headers: {
-              Authorization: `Bearer ${token}`,
-              'Content-Type': 'application/json',
-            },
-            body: JSON.stringify({
-              summary,
-              description,
-              start: { dateTime: startDate.toISOString() },
-              end: { dateTime: endDate.toISOString() },
-            }),
+          const durationMinutes = Math.max(5, Number(cfg.durationMinutes || 30));
+          const res = await createGoogleCalendarEvent(auth.client, {
+            calendarId,
+            summary,
+            description,
+            startIso,
+            durationMinutes,
           });
-          const data = (await res.json()) as Record<string, unknown>;
-          if (!res.ok) throw new Error(`Google Calendar API error (${res.status}): ${JSON.stringify(data)}`);
-          out.push({
-            json: { created: true, eventId: data.id, htmlLink: data.htmlLink, summary },
-            pairedItem: { item: idx, input: 0 },
-          });
+          out.push({ json: res, pairedItem: { item: idx, input: 0 } });
         } else {
           const maxResults = Math.min(Number(cfg.maxResults || 10), 25);
-          const url = new URL(`https://www.googleapis.com/calendar/v3/calendars/${calendarId}/events`);
-          url.searchParams.set('maxResults', String(maxResults));
-          url.searchParams.set('singleEvents', 'true');
-          url.searchParams.set('orderBy', 'startTime');
-          url.searchParams.set('timeMin', new Date().toISOString());
-          const res = await fetch(url.toString(), {
-            headers: { Authorization: `Bearer ${token}` },
-          });
-          const data = (await res.json()) as Record<string, unknown>;
-          if (!res.ok) throw new Error(`Google Calendar API error (${res.status}): ${JSON.stringify(data)}`);
-          out.push({ json: { events: data.items || [] }, pairedItem: { item: idx, input: 0 } });
+          const res = await listGoogleCalendarEvents(auth.client, { calendarId, maxResults });
+          out.push({ json: res, pairedItem: { item: idx, input: 0 } });
         }
       }
       return { items: out };
