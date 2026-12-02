@@ -41,7 +41,7 @@ function isPrivateIpv6(ip: string): boolean {
 
 /**
  * Validates outbound HTTP/MCP URLs to prevent SSRF against internal cloud metadata or private subnets.
- * Relative paths starting with `/api/mcp/` are resolved strictly against the local Cipher Flow server.
+ * Relative paths starting with `/api/mcp/` are resolved strictly against the local Kshri Flow server.
  */
 export function validateOutboundUrl(
   rawUrl: string,

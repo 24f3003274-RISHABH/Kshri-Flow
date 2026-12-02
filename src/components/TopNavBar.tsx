@@ -79,15 +79,15 @@ export function TopNavBar({
       {/* Left Zone: Brand + Workflow Switcher + Active Arm Toggle */}
       <div className="flex items-center gap-3 min-w-0">
         <div className="flex items-center gap-2.5 shrink-0 pr-3 border-r border-[#1E2738]">
-          <div className="w-7 h-7 rounded-md bg-[#0B0F17] border border-[#00E5FF]/50 flex items-center justify-center">
+          <div className="w-7 h-7 rounded-md bg-[#0B0F17] border border-[#00E5FF]/55 flex items-center justify-center">
             <svg viewBox="0 0 24 24" className="w-4 h-4 text-[#00E5FF]" fill="none" stroke="currentColor" strokeWidth="2.2">
-              <path d="M4 7h6l4 10h6" strokeLinecap="round" strokeLinejoin="round" />
-              <circle cx="4" cy="7" r="2" fill="currentColor" />
-              <circle cx="20" cy="17" r="2" fill="currentColor" />
+              <path d="M6 5v14M6 12l8-7M10 10.5L18 19" strokeLinecap="round" strokeLinejoin="round" />
+              <circle cx="14.5" cy="5" r="1.8" fill="currentColor" stroke="none" />
+              <circle cx="18" cy="19" r="1.8" fill="currentColor" stroke="none" />
             </svg>
           </div>
           <span className="text-[15px] font-bold tracking-tight text-[#E6EDF7] whitespace-nowrap shrink-0">
-            Cipher Flow
+            Kshri Flow
           </span>
         </div>
 

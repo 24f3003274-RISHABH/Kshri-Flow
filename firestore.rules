@@ -63,12 +63,13 @@ service cloud.firestore {
     function isValidWorkflowSettings(settings) {
       return settings is map
         && settings.keys().hasAll(['timezone', 'executionTimeoutMs', 'saveExecutionData'])
-        && settings.keys().hasOnly(['timezone', 'executionTimeoutMs', 'saveExecutionData'])
+        && settings.keys().hasOnly(['timezone', 'executionTimeoutMs', 'saveExecutionData', 'variables'])
         && isValidString(settings.timezone, 1, 64)
         && settings.executionTimeoutMs is number
         && settings.executionTimeoutMs >= 1000
         && settings.executionTimeoutMs <= 300000
-        && settings.saveExecutionData is bool;
+        && settings.saveExecutionData is bool
+        && (!('variables' in settings) || (settings.variables is map && settings.variables.size() <= 50));
     }
 
     function isValidLogList(logs) {

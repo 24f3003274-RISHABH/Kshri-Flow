@@ -139,7 +139,7 @@ export const WORKFLOW_TEMPLATES: WorkflowTemplate[] = [
     name: 'GitHub & MCP Autonomous Analyst',
     category: 'MCP Orchestration',
     description:
-      'Demonstrates Cipher Flow as an MCP Client: attaches a live Streamable HTTP MCP Client Tool sub-node to a Gemini AI Agent for autonomous tool discovery and execution.',
+      'Demonstrates Kshri Flow as an MCP Client: attaches a live Streamable HTTP MCP Client Tool sub-node to a Gemini AI Agent for autonomous tool discovery and execution.',
     tags: ['mcp-client', 'ai-agent', 'developer'],
     nodes: [
       {
@@ -186,7 +186,7 @@ export const WORKFLOW_TEMPLATES: WorkflowTemplate[] = [
         id: 'mcp_client_1',
         type: 'mcp_client_tool',
         category: 'mcp',
-        label: 'Cipher MCP Tools Server',
+        label: 'Kshri MCP Tools Server',
         position: { x: 440, y: 390 },
         config: {
           serverUrl: '/api/mcp/demo-tools',
@@ -234,7 +234,7 @@ export const WORKFLOW_TEMPLATES: WorkflowTemplate[] = [
         config: {
           path: 'orders-sync',
           httpMethod: 'POST',
-          hmacHeader: 'x-cipher-signature',
+          hmacHeader: 'x-kshri-signature',
           requireHmac: false,
           responseMode: 'immediate',
         },
@@ -310,10 +310,10 @@ export const WORKFLOW_TEMPLATES: WorkflowTemplate[] = [
         position: { x: 80, y: 180 },
         config: {
           serverId: 'support-kb-mcp',
-          serverName: 'Cipher Support Knowledge Server',
+          serverName: 'Kshri Support Knowledge Server',
           toolName: 'ask_support_kb',
           toolDescription:
-            'Searches the embedded Cipher Flow knowledge base via Vector RAG and answers enterprise support queries.',
+            'Searches the embedded Kshri Flow knowledge base via Vector RAG and answers enterprise support queries.',
           inputSchemaJson: JSON.stringify(
             {
               type: 'object',
@@ -339,11 +339,11 @@ export const WORKFLOW_TEMPLATES: WorkflowTemplate[] = [
           operation: 'query',
           backend: 'in_memory',
           namespace: 'support-kb',
-          textExpression: '{{ $json.query || $json.message || "What is Cipher Flow SLA and encryption?" }}',
+          textExpression: '{{ $json.query || $json.message || "What is Kshri Flow SLA and encryption?" }}',
           chunkSize: 400,
           topK: 3,
           seedDocument:
-            'Cipher Flow Enterprise SLA guarantees 99.95% uptime across multi-region nodes. All credentials are encrypted server-side using AES-256-GCM authenticated encryption. External AI clients such as Claude Desktop, Cursor, and VS Code can connect to any active MCP Server Trigger via Streamable HTTP with Bearer authentication.',
+            'Kshri Flow Enterprise SLA guarantees 99.95% uptime across multi-region nodes. All credentials are encrypted server-side using AES-256-GCM authenticated encryption. External AI clients such as Claude Desktop, Cursor, and VS Code can connect to any active MCP Server Trigger via Streamable HTTP with Bearer authentication.',
         },
         retryPolicy: { maxRetries: 1, backoffMs: 500 },
         continueOnFail: false,

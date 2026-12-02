@@ -28,7 +28,7 @@ import type {
   WorkflowNode,
   WorkflowNodeType,
 } from '../shared/types';
-import { CipherFlowNode, ExecutionEdge, type CanvasNodeData } from './CanvasNode';
+import { KshriFlowNode, ExecutionEdge, type CanvasNodeData } from './CanvasNode';
 
 interface WorkflowCanvasProps {
   workflow: WorkflowGraph;
@@ -50,7 +50,7 @@ interface WorkflowCanvasProps {
 }
 
 const NODE_TYPES = {
-  cipherNode: CipherFlowNode,
+  kshriNode: KshriFlowNode,
 };
 
 const EDGE_TYPES = {
@@ -82,7 +82,7 @@ function InnerCanvas({
       const state = nodeRunState[wfNode.id];
       return {
         id: wfNode.id,
-        type: 'cipherNode',
+        type: 'kshriNode',
         position: wfNode.position,
         selected: wfNode.id === selectedNodeId,
         data: {
@@ -173,7 +173,7 @@ function InnerCanvas({
   const handleDrop = useCallback(
     (e: React.DragEvent) => {
       e.preventDefault();
-      const nodeType = e.dataTransfer.getData('application/cipherflow-node') as WorkflowNodeType;
+      const nodeType = e.dataTransfer.getData('application/kshriflow-node') as WorkflowNodeType;
       if (!nodeType) return;
       const pos = screenToFlowPosition({ x: e.clientX, y: e.clientY });
       onDropNewNode(nodeType, { x: Math.round(pos.x - 110), y: Math.round(pos.y - 36) });

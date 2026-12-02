@@ -1,3 +1,5 @@
+import fs from 'fs';
+import path from 'path';
 import type {
   CredentialRecord,
   McpEndpointRecord,
@@ -21,13 +23,25 @@ export interface ChatMemoryTurn {
   timestamp: string;
 }
 
+interface PersistedSnapshot {
+  version: number;
+  savedAt: string;
+  workflows: WorkflowGraph[];
+  credentials: CredentialRecord[];
+  executions: WorkflowExecution[];
+  mcpEndpoints: McpEndpointRecord[];
+}
+
 /**
  * Pluggable Persistence Abstraction Layer.
- * Active runtime defaults to In-Memory (synced with Cloud Firestore per-tenant on the client),
- * and exposes clean PostgreSQL / MongoDB adapter hooks via STORAGE_DRIVER & DATABASE_URL.
+ * Persists workflows, encrypted Vault credentials, execution history, and MCP endpoints
+ * to an atomic disk-backed JSON database (`server/data/kshriflow-store.json`) so active
+ * Cron schedules and Webhook listeners survive server restarts and redeployments.
+ * Also supports pluggable PostgreSQL / MongoDB drivers via STORAGE_DRIVER & DATABASE_URL.
  */
 export interface PersistenceAdapter {
-  readonly driverName: 'memory' | 'postgres' | 'mongodb';
+  readonly driverName: 'file' | 'memory' | 'postgres' | 'mongodb';
+  init(): Promise<void>;
   upsertWorkflow(workflow: WorkflowGraph): Promise<void>;
   getWorkflow(workflowId: string): Promise<WorkflowGraph | undefined>;
   listWorkflowsByOwner(ownerId: string): Promise<WorkflowGraph[]>;
@@ -55,17 +69,79 @@ export interface PersistenceAdapter {
   appendChatMemory(sessionKey: string, turn: ChatMemoryTurn, maxTurns: number): void;
 }
 
-class InMemoryPersistenceAdapter implements PersistenceAdapter {
-  public readonly driverName = 'memory' as const;
+class PersistentFileAdapter implements PersistenceAdapter {
+  public readonly driverName: 'file' | 'memory' | 'postgres' | 'mongodb' = 'file';
   private workflows = new Map<string, WorkflowGraph>();
   private credentials = new Map<string, CredentialRecord>();
   private executions = new Map<string, WorkflowExecution>();
   private mcpEndpoints = new Map<string, McpEndpointRecord>();
   private vectorDocs = new Map<string, VectorDocRecord[]>();
   private chatMemory = new Map<string, ChatMemoryTurn[]>();
+  private readonly dataDir: string;
+  private readonly filePath: string;
+  private flushTimer: ReturnType<typeof setTimeout> | null = null;
+
+  constructor() {
+    this.dataDir = path.resolve(process.cwd(), 'server', 'data');
+    this.filePath = path.resolve(this.dataDir, 'kshriflow-store.json');
+    if (!this.filePath.startsWith(this.dataDir + path.sep)) {
+      throw new Error('Invalid storage file path boundary.');
+    }
+  }
+
+  async init(): Promise<void> {
+    try {
+      fs.mkdirSync(this.dataDir, { recursive: true });
+      if (!fs.existsSync(this.filePath)) return;
+      const raw = fs.readFileSync(this.filePath, 'utf8');
+      if (!raw.trim()) return;
+      const snapshot = JSON.parse(raw) as Partial<PersistedSnapshot>;
+      for (const wf of snapshot.workflows || []) {
+        if (wf?.id) this.workflows.set(wf.id, wf);
+      }
+      for (const cred of snapshot.credentials || []) {
+        if (cred?.id) this.credentials.set(cred.id, cred);
+      }
+      for (const ex of snapshot.executions || []) {
+        if (ex?.id) this.executions.set(ex.id, ex);
+      }
+      for (const ep of snapshot.mcpEndpoints || []) {
+        if (ep?.id) this.mcpEndpoints.set(ep.id, ep);
+      }
+    } catch (err) {
+      console.error('[Kshri Flow] Failed to hydrate persistent store:', err);
+    }
+  }
+
+  private schedulePersist(): void {
+    if (this.flushTimer) clearTimeout(this.flushTimer);
+    this.flushTimer = setTimeout(() => {
+      this.flushNow();
+    }, 120);
+  }
+
+  private flushNow(): void {
+    try {
+      fs.mkdirSync(this.dataDir, { recursive: true });
+      const snapshot: PersistedSnapshot = {
+        version: 1,
+        savedAt: new Date().toISOString(),
+        workflows: Array.from(this.workflows.values()),
+        credentials: Array.from(this.credentials.values()),
+        executions: Array.from(this.executions.values()).slice(-200),
+        mcpEndpoints: Array.from(this.mcpEndpoints.values()),
+      };
+      const tmpPath = `${this.filePath}.tmp`;
+      fs.writeFileSync(tmpPath, JSON.stringify(snapshot, null, 2), 'utf8');
+      fs.renameSync(tmpPath, this.filePath);
+    } catch (err) {
+      console.error('[Kshri Flow] Persistent store flush error:', err);
+    }
+  }
 
   async upsertWorkflow(workflow: WorkflowGraph): Promise<void> {
     this.workflows.set(workflow.id, workflow);
+    this.flushNow();
   }
 
   async getWorkflow(workflowId: string): Promise<WorkflowGraph | undefined> {
@@ -82,10 +158,12 @@ class InMemoryPersistenceAdapter implements PersistenceAdapter {
 
   async deleteWorkflow(workflowId: string): Promise<void> {
     this.workflows.delete(workflowId);
+    this.flushNow();
   }
 
   async upsertCredential(cred: CredentialRecord): Promise<void> {
     this.credentials.set(cred.id, cred);
+    this.schedulePersist();
   }
 
   async getCredential(credentialId: string, ownerId: string): Promise<CredentialRecord | undefined> {
@@ -102,16 +180,17 @@ class InMemoryPersistenceAdapter implements PersistenceAdapter {
     const found = this.credentials.get(credentialId);
     if (found && found.ownerId === ownerId) {
       this.credentials.delete(credentialId);
+      this.schedulePersist();
     }
   }
 
   async saveExecution(exec: WorkflowExecution): Promise<void> {
     this.executions.set(exec.id, exec);
-    // Keep bounded execution ring buffer per server instance
     if (this.executions.size > 400) {
       const oldestKey = this.executions.keys().next().value;
       if (oldestKey) this.executions.delete(oldestKey);
     }
+    this.schedulePersist();
   }
 
   async getExecution(executionId: string): Promise<WorkflowExecution | undefined> {
@@ -127,6 +206,7 @@ class InMemoryPersistenceAdapter implements PersistenceAdapter {
 
   async upsertMcpEndpoint(endpoint: McpEndpointRecord): Promise<void> {
     this.mcpEndpoints.set(endpoint.id, endpoint);
+    this.flushNow();
   }
 
   async getMcpEndpoint(serverId: string): Promise<McpEndpointRecord | undefined> {
@@ -139,6 +219,7 @@ class InMemoryPersistenceAdapter implements PersistenceAdapter {
 
   async deleteMcpEndpoint(serverId: string): Promise<void> {
     this.mcpEndpoints.delete(serverId);
+    this.flushNow();
   }
 
   async addVectorDocument(doc: VectorDocRecord): Promise<void> {
@@ -165,11 +246,7 @@ class InMemoryPersistenceAdapter implements PersistenceAdapter {
   }
 }
 
-/**
- * Pluggable Postgres / MongoDB wrapper stubs that inherit InMemory cache fallback
- * when DATABASE_URL is not configured, providing a clean drop-in repository boundary.
- */
-class PluggableExternalAdapter extends InMemoryPersistenceAdapter {
+class PluggableExternalAdapter extends PersistentFileAdapter {
   public readonly externalDriver: 'postgres' | 'mongodb';
   public readonly connectionUrl: string;
 
@@ -181,12 +258,12 @@ class PluggableExternalAdapter extends InMemoryPersistenceAdapter {
 }
 
 function createPersistenceAdapter(): PersistenceAdapter {
-  const driver = (process.env.STORAGE_DRIVER || 'memory').toLowerCase();
+  const driver = (process.env.STORAGE_DRIVER || 'file').toLowerCase();
   const dbUrl = process.env.DATABASE_URL || '';
   if ((driver === 'postgres' || driver === 'mongodb') && dbUrl) {
     return new PluggableExternalAdapter(driver, dbUrl);
   }
-  return new InMemoryPersistenceAdapter();
+  return new PersistentFileAdapter();
 }
 
 export const store: PersistenceAdapter = createPersistenceAdapter();

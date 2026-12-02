@@ -216,17 +216,17 @@ async function ensureUserProfileDoc(user: User): Promise<void> {
     if (!snap.exists()) {
       await setDoc(ref, {
         uid,
-        email: (user.email || 'user@cipherflow.dev').slice(0, 256),
-        displayName: (user.displayName || user.email?.split('@')[0] || 'Cipher Operator').slice(0, 128),
+        email: (user.email || 'user@kshriflow.dev').slice(0, 256),
+        displayName: (user.displayName || user.email?.split('@')[0] || 'Kshri Operator').slice(0, 128),
         photoURL: (user.photoURL || '').slice(0, 512),
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
     } else {
       await updateDoc(ref, {
-        displayName: (user.displayName || user.email?.split('@')[0] || 'Cipher Operator').slice(0, 128),
+        displayName: (user.displayName || user.email?.split('@')[0] || 'Kshri Operator').slice(0, 128),
         photoURL: (user.photoURL || '').slice(0, 512),
-        email: (user.email || 'user@cipherflow.dev').slice(0, 256),
+        email: (user.email || 'user@kshriflow.dev').slice(0, 256),
         updatedAt: serverTimestamp(),
       });
     }
@@ -291,10 +291,22 @@ export async function saveWorkflowToFirestore(workflow: WorkflowGraph): Promise<
     .filter(Boolean)
     .slice(0, 10);
 
-  const settings = {
+  const rawVars = workflow.settings?.variables;
+  const sanitizedVariables: Record<string, string> = {};
+  if (rawVars && typeof rawVars === 'object') {
+    for (const [k, v] of Object.entries(rawVars).slice(0, 50)) {
+      const cleanKey = String(k).trim().slice(0, 64);
+      if (cleanKey) {
+        sanitizedVariables[cleanKey] = String(v ?? '').slice(0, 500);
+      }
+    }
+  }
+
+  const settings: Record<string, unknown> = {
     timezone: String(workflow.settings?.timezone || 'UTC').slice(0, 64),
     executionTimeoutMs: Math.min(Math.max(Number(workflow.settings?.executionTimeoutMs || 60000), 1000), 300000),
     saveExecutionData: Boolean(workflow.settings?.saveExecutionData ?? true),
+    ...(Object.keys(sanitizedVariables).length > 0 ? { variables: sanitizedVariables } : {}),
   };
 
   // Strip undefined values so Firestore native Maps stay clean

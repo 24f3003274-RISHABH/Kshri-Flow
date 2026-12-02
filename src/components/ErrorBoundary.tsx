@@ -17,7 +17,7 @@ export class ErrorBoundary extends React.Component<{ children: React.ReactNode }
   }
 
   componentDidCatch(error: Error): void {
-    console.error('[Cipher Flow ErrorBoundary]', error);
+    console.error('[Kshri Flow ErrorBoundary]', error);
   }
 
   render() {
@@ -40,7 +40,7 @@ export class ErrorBoundary extends React.Component<{ children: React.ReactNode }
               <h2 className="text-base font-semibold">Studio Runtime Interruption</h2>
             </div>
             <p className="text-sm text-slate-300 leading-relaxed">
-              Cipher Flow encountered an error while syncing workspace state. Your workflow graph remains intact.
+              Kshri Flow encountered an error while syncing workspace state. Your workflow graph remains intact.
             </p>
             <pre className="text-xs font-mono bg-[#0B0F17] border border-slate-800 rounded-lg p-3 text-red-300 overflow-x-auto whitespace-pre-wrap">
               {friendlyDetail}

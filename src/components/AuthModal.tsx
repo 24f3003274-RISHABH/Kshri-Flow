@@ -89,7 +89,7 @@ export function AuthModal({
         <div className="px-5 py-4 border-b border-[#1E2738] flex items-center justify-between">
           <div>
             <h2 className="text-sm font-semibold text-[#E6EDF7]">
-              {user ? 'Account & Google Workspace' : 'Sign In to Cipher Flow'}
+              {user ? 'Account & Google Workspace' : 'Sign In to Kshri Flow'}
             </h2>
             <p className="text-xs text-slate-400 mt-0.5">
               Multi-tenant Cloud Firestore sync & Google Workspace Actions

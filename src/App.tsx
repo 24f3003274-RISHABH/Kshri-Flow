@@ -178,7 +178,7 @@ function StudioApp() {
           }
         }
       } catch (err) {
-        console.error('[Cipher Flow] Sync error:', err);
+        console.error('[Kshri Flow] Sync error:', err);
       }
 
       if (persistFirestore && user?.emailVerified) {
@@ -576,9 +576,25 @@ function StudioApp() {
         }
 
         const nodeOutputs: Record<string, ExecutionItem[]> = {};
+        const lineageById: Record<
+          string,
+          { nodeId: string; nodeLabel: string; parentNodeIds: string[]; outputItems: ExecutionItem[] }
+        > = {};
         for (const l of Object.values(latestLogs)) {
           nodeOutputs[l.nodeLabel] = l.outputItems;
+          const parentIds = activeWorkflow.edges
+            .filter((e) => e.target === l.nodeId && e.targetHandle !== 'tool' && e.sourceHandle !== 'tool')
+            .map((e) => e.source);
+          lineageById[l.nodeId] = {
+            nodeId: l.nodeId,
+            nodeLabel: l.nodeLabel,
+            parentNodeIds: parentIds,
+            outputItems: l.outputItems,
+          };
         }
+        const incomingParent = activeWorkflow.edges.find(
+          (e) => e.target === node.id && e.targetHandle !== 'tool' && e.sourceHandle !== 'tool'
+        )?.source;
 
         const res = await fetch('/api/nodes/test-step', {
           method: 'POST',
@@ -589,6 +605,8 @@ function StudioApp() {
             ownerId,
             inputItems,
             nodeOutputs,
+            lineageById,
+            parentNodeId: incomingParent,
             credentials,
           }),
         });
@@ -713,6 +731,7 @@ function StudioApp() {
       setActiveWorkflowId(remaining[0].id);
       setSelectedNodeId(null);
     }
+    fetch(`/api/workflows/${encodeURIComponent(id)}`, { method: 'DELETE' }).catch(() => {});
     if (user?.emailVerified) {
       deleteWorkflowFromFirestore(id).catch(() => {});
     }
@@ -723,7 +742,7 @@ function StudioApp() {
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `${activeWorkflow.name.toLowerCase().replace(/[^a-z0-9]+/g, '-')}.cipherflow.json`;
+    a.download = `${activeWorkflow.name.toLowerCase().replace(/[^a-z0-9]+/g, '-')}.kshriflow.json`;
     a.click();
     URL.revokeObjectURL(url);
   };
@@ -732,7 +751,7 @@ function StudioApp() {
     try {
       const parsed = JSON.parse(jsonText) as Partial<WorkflowGraph>;
       if (!Array.isArray(parsed.nodes) || !Array.isArray(parsed.edges)) {
-        throw new Error('Invalid Cipher Flow JSON: nodes[] and edges[] are required.');
+        throw new Error('Invalid Kshri Flow JSON: nodes[] and edges[] are required.');
       }
       const imported: WorkflowGraph = {
         id: `wf_imp_${Date.now().toString(36)}`,
@@ -880,6 +899,7 @@ function StudioApp() {
             node={selectedNode}
             credentials={credentials}
             upstreamItems={selectedUpstreamItems}
+            allNodeLogs={latestLogs}
             latestLog={latestLogs[selectedNode.id]}
             ownerId={ownerId}
             hasWorkspaceToken={hasWorkspaceToken}
@@ -887,6 +907,12 @@ function StudioApp() {
               updateActiveWorkflow((wf) => ({
                 ...wf,
                 nodes: wf.nodes.map((n) => (n.id === updated.id ? updated : n)),
+              }))
+            }
+            onUpdateVariables={(variables) =>
+              updateActiveWorkflow((wf) => ({
+                ...wf,
+                settings: { ...wf.settings, variables },
               }))
             }
             onTestStep={handleTestStep}
@@ -966,7 +992,7 @@ function StudioApp() {
         onAuthUpdated={(u, hasWs) => {
           setUser(u);
           setHasWorkspaceToken(hasWs);
-          showToast(hasWs ? 'Signed in & Google Workspace connected.' : 'Signed in to Cipher Flow.');
+          showToast(hasWs ? 'Signed in & Google Workspace connected.' : 'Signed in to Kshri Flow.');
         }}
       />
 

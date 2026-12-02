@@ -6,6 +6,7 @@ import {
   resolveExpressionsDeep,
   runSandboxedCodeNode,
   type ExpressionContext,
+  type NodeLineageRecord,
 } from './expressionEngine';
 import { decryptSecretPayload } from './cryptoVault';
 import { store } from './storageAdapter';
@@ -22,6 +23,8 @@ export interface NodeExecutionContext {
   workflow: WorkflowGraph;
   ownerId: string;
   nodeOutputs: Record<string, ExecutionItem[]>;
+  lineageById?: Record<string, NodeLineageRecord>;
+  parentNodeId?: string;
   workspaceAccessToken?: string;
 }
 
@@ -39,22 +42,24 @@ export interface NodeExecutionOutcome {
 
 function buildExprContext(
   item: ExecutionItem,
+  itemIndex: number,
   allItems: ExecutionItem[],
-  nodeOutputs: Record<string, ExecutionItem[]>
+  ctx: NodeExecutionContext,
+  nodeId: string
 ): ExpressionContext {
-  const $node: Record<string, { json: Record<string, unknown>; items: ExecutionItem[] }> = {};
-  for (const [label, list] of Object.entries(nodeOutputs)) {
-    $node[label] = {
-      json: list[0]?.json || {},
-      items: list,
-    };
-  }
+  const nowIso = new Date().toISOString();
   return {
     $json: item.json || {},
+    $binary: item.binary,
     $items: allItems,
-    $node,
-    $now: new Date().toISOString(),
-    $env: {},
+    $itemIndex: itemIndex,
+    currentNodeId: nodeId,
+    parentNodeId: ctx.parentNodeId,
+    lineageById: ctx.lineageById,
+    nodeOutputs: ctx.nodeOutputs,
+    $now: nowIso,
+    $today: nowIso.slice(0, 10),
+    $vars: ctx.workflow.settings?.variables || {},
   };
 }
 
@@ -157,23 +162,48 @@ export async function executeWorkflowNode(
 
   switch (node.type) {
     // -----------------------------------------------------------------------
-    // TRIGGERS
+    // TRIGGERS (Root items start lineage at index i)
     // -----------------------------------------------------------------------
     case 'manual_trigger': {
       if (inputItems.length > 0 && Object.keys(inputItems[0].json || {}).length > 0) {
-        return { items: inputItems };
+        return {
+          items: inputItems.map((it, idx) => ({
+            ...it,
+            pairedItem: { item: idx, input: 0 },
+          })),
+        };
       }
-      let parsed: Record<string, unknown> = {};
+      let parsed: unknown = {};
       if (typeof cfg.payloadJson === 'string' && cfg.payloadJson.trim()) {
-        parsed = JSON.parse(cfg.payloadJson) as Record<string, unknown>;
+        parsed = JSON.parse(cfg.payloadJson);
       }
-      return { items: [{ json: parsed }] };
+      if (Array.isArray(parsed)) {
+        return {
+          items: parsed.map((entry, idx) => ({
+            json: entry && typeof entry === 'object' ? (entry as Record<string, unknown>) : { value: entry },
+            pairedItem: { item: idx, input: 0 },
+          })),
+        };
+      }
+      return {
+        items: [
+          {
+            json: (parsed && typeof parsed === 'object' ? parsed : { value: parsed }) as Record<string, unknown>,
+            pairedItem: { item: 0, input: 0 },
+          },
+        ],
+      };
     }
 
     case 'webhook_trigger':
     case 'chat_trigger':
     case 'mcp_server_trigger': {
-      return { items };
+      return {
+        items: items.map((it, idx) => ({
+          ...it,
+          pairedItem: { item: idx, input: 0 },
+        })),
+      };
     }
 
     case 'schedule_trigger': {
@@ -186,13 +216,14 @@ export async function executeWorkflowNode(
               cronExpression: cfg.cronExpression || '*/15 * * * *',
               triggeredAt: new Date().toISOString(),
             },
+            pairedItem: { item: 0, input: 0 },
           },
         ],
       };
     }
 
     // -----------------------------------------------------------------------
-    // CORE LOGIC & CODE
+    // CORE LOGIC & CODE (Strict pairedItem Lineage Preservation)
     // -----------------------------------------------------------------------
     case 'if_condition': {
       const combinator = String(cfg.combinator || 'AND').toUpperCase();
@@ -202,8 +233,8 @@ export async function executeWorkflowNode(
       const trueItems: ExecutionItem[] = [];
       const falseItems: ExecutionItem[] = [];
 
-      for (const item of items) {
-        const exprCtx = buildExprContext(item, items, ctx.nodeOutputs);
+      items.forEach((item, idx) => {
+        const exprCtx = buildExprContext(item, idx, items, ctx, node.id);
         const results = conditions.map((c) => {
           const leftVal = evaluateExpressionString(String(c.left ?? ''), exprCtx);
           const rightVal = evaluateExpressionString(String(c.right ?? ''), exprCtx);
@@ -215,9 +246,16 @@ export async function executeWorkflowNode(
             : combinator === 'OR'
               ? results.some(Boolean)
               : results.every(Boolean);
-        if (matched) trueItems.push(item);
-        else falseItems.push(item);
-      }
+
+        const linkedItem: ExecutionItem = {
+          json: item.json,
+          ...(item.binary ? { binary: item.binary } : {}),
+          pairedItem: { item: idx, input: 0 },
+        };
+
+        if (matched) trueItems.push(linkedItem);
+        else falseItems.push(linkedItem);
+      });
 
       return {
         items: trueItems.length > 0 ? trueItems : falseItems,
@@ -232,30 +270,45 @@ export async function executeWorkflowNode(
         : [];
       const branches: Record<string, ExecutionItem[]> = { default: [] };
       for (const c of cases) branches[c.handle] = [];
+      const allRouted: ExecutionItem[] = [];
 
-      for (const item of items) {
-        const exprCtx = buildExprContext(item, items, ctx.nodeOutputs);
+      items.forEach((item, idx) => {
+        const exprCtx = buildExprContext(item, idx, items, ctx, node.id);
         const evaluated = String(evaluateExpressionString(valueExpr, exprCtx) ?? '').toLowerCase();
         const found = cases.find((c) => evaluated === String(c.match || '').toLowerCase());
+        const linkedItem: ExecutionItem = {
+          json: item.json,
+          ...(item.binary ? { binary: item.binary } : {}),
+          pairedItem: { item: idx, input: 0 },
+        };
+        allRouted.push(linkedItem);
         if (found) {
-          branches[found.handle].push(item);
+          branches[found.handle].push(linkedItem);
         } else {
-          branches.default.push(item);
+          branches.default.push(linkedItem);
         }
-      }
+      });
 
-      return { items, branchOutputs: branches };
+      return { items: allRouted, branchOutputs: branches };
     }
 
     case 'filter_items': {
       const fieldExpr = String(cfg.field || '');
       const operator = String(cfg.operator || 'is_not_empty');
       const valueExpr = String(cfg.value ?? '');
-      const kept = items.filter((item) => {
-        const exprCtx = buildExprContext(item, items, ctx.nodeOutputs);
+      const kept: ExecutionItem[] = [];
+
+      items.forEach((item, idx) => {
+        const exprCtx = buildExprContext(item, idx, items, ctx, node.id);
         const leftVal = evaluateExpressionString(fieldExpr, exprCtx);
         const rightVal = evaluateExpressionString(valueExpr, exprCtx);
-        return compareValues(leftVal, operator, rightVal);
+        if (compareValues(leftVal, operator, rightVal)) {
+          kept.push({
+            json: item.json,
+            ...(item.binary ? { binary: item.binary } : {}),
+            pairedItem: { item: idx, input: 0 },
+          });
+        }
       });
       return { items: kept };
     }
@@ -265,14 +318,18 @@ export async function executeWorkflowNode(
       const fields = Array.isArray(cfg.fields)
         ? (cfg.fields as Array<{ key: string; value: string }>)
         : [];
-      const out = items.map((item) => {
-        const exprCtx = buildExprContext(item, items, ctx.nodeOutputs);
+      const out: ExecutionItem[] = items.map((item, idx) => {
+        const exprCtx = buildExprContext(item, idx, items, ctx, node.id);
         const nextJson: Record<string, unknown> = keepOnlySet ? {} : { ...item.json };
         for (const f of fields) {
           if (!f.key?.trim()) continue;
           nextJson[f.key.trim()] = evaluateExpressionString(String(f.value ?? ''), exprCtx);
         }
-        return { ...item, json: nextJson };
+        return {
+          ...(item.binary ? { binary: item.binary } : {}),
+          json: nextJson,
+          pairedItem: { item: idx, input: 0 },
+        };
       });
       return { items: out };
     }
@@ -281,21 +338,34 @@ export async function executeWorkflowNode(
       const mode = String(cfg.mode || 'append');
       const joinKey = String(cfg.joinKey || 'id');
       if (mode === 'combine_by_key' && joinKey) {
-        const mergedMap = new Map<string, Record<string, unknown>>();
-        for (const item of items) {
+        const mergedMap = new Map<string, { json: Record<string, unknown>; refs: Array<{ item: number; input: number }> }>();
+        items.forEach((item, idx) => {
           const key = String(item.json[joinKey] ?? crypto.randomUUID());
-          const prev = mergedMap.get(key) || {};
-          mergedMap.set(key, { ...prev, ...item.json });
-        }
-        return { items: Array.from(mergedMap.values()).map((json) => ({ json })) };
+          const prev = mergedMap.get(key) || { json: {}, refs: [] };
+          mergedMap.set(key, {
+            json: { ...prev.json, ...item.json },
+            refs: [...prev.refs, { item: idx, input: 0 }],
+          });
+        });
+        return {
+          items: Array.from(mergedMap.values()).map((entry) => ({
+            json: entry.json,
+            pairedItem: entry.refs.length === 1 ? entry.refs[0] : entry.refs,
+          })),
+        };
       }
-      return { items };
+      return {
+        items: items.map((it, idx) => ({
+          ...it,
+          pairedItem: { item: idx, input: 0 },
+        })),
+      };
     }
 
     case 'split_out': {
       const fieldName = String(cfg.fieldToSplit || 'items').trim();
       const out: ExecutionItem[] = [];
-      for (const item of items) {
+      items.forEach((item, idx) => {
         const target = item.json[fieldName];
         if (Array.isArray(target)) {
           for (const elem of target) {
@@ -304,12 +374,16 @@ export async function executeWorkflowNode(
                 elem && typeof elem === 'object'
                   ? (elem as Record<string, unknown>)
                   : { value: elem, parent: item.json },
+              pairedItem: { item: idx, input: 0 },
             });
           }
         } else {
-          out.push(item);
+          out.push({
+            ...item,
+            pairedItem: { item: idx, input: 0 },
+          });
         }
-      }
+      });
       return { items: out };
     }
 
@@ -322,6 +396,7 @@ export async function executeWorkflowNode(
               [dest]: items.map((i) => i.json),
               count: items.length,
             },
+            pairedItem: items.map((_, idx) => ({ item: idx, input: 0 })),
           },
         ],
       };
@@ -338,13 +413,19 @@ export async function executeWorkflowNode(
             batchSize: chunk.length,
             items: chunk.map((c) => c.json),
           },
+          pairedItem: chunk.map((_, offset) => ({ item: i + offset, input: 0 })),
         });
       }
       return {
         items: batches,
         branchOutputs: {
           loop: batches,
-          done: [{ json: { totalItems: items.length, totalBatches: batches.length, completed: true } }],
+          done: [
+            {
+              json: { totalItems: items.length, totalBatches: batches.length, completed: true },
+              pairedItem: items.map((_, idx) => ({ item: idx, input: 0 })),
+            },
+          ],
         },
       };
     }
@@ -353,28 +434,40 @@ export async function executeWorkflowNode(
       const delayMs = Math.max(0, Math.min(Number(cfg.delayMs || 500), 15000));
       await new Promise((resolve) => setTimeout(resolve, delayMs));
       return {
-        items: items.map((item) => ({
+        items: items.map((item, idx) => ({
           ...item,
           json: { ...item.json, waitedMs: delayMs },
+          pairedItem: { item: idx, input: 0 },
         })),
       };
     }
 
     case 'code_js': {
       const code = String(cfg.code || 'return items;');
-      const out = runSandboxedCodeNode(code, items, ctx.nodeOutputs);
+      const nowIso = new Date().toISOString();
+      const out = runSandboxedCodeNode(code, items, {
+        $items: items,
+        currentNodeId: node.id,
+        parentNodeId: ctx.parentNodeId,
+        lineageById: ctx.lineageById,
+        nodeOutputs: ctx.nodeOutputs,
+        $now: nowIso,
+        $today: nowIso.slice(0, 10),
+        $vars: ctx.workflow.settings?.variables || {},
+      });
       return { items: out };
     }
 
     // -----------------------------------------------------------------------
-    // ACTIONS & INTEGRATIONS
+    // ACTIONS & INTEGRATIONS (Preserve pairedItem per input item)
     // -----------------------------------------------------------------------
     case 'http_request': {
       const cred = await resolveCredentialSecrets(node.credentialId, ctx.ownerId);
       const out: ExecutionItem[] = [];
 
-      for (const item of items) {
-        const exprCtx = buildExprContext(item, items, ctx.nodeOutputs);
+      for (let idx = 0; idx < items.length; idx++) {
+        const item = items[idx];
+        const exprCtx = buildExprContext(item, idx, items, ctx, node.id);
         const method = String(cfg.method || 'GET').toUpperCase();
         const rawUrl = String(evaluateExpressionString(String(cfg.url || ''), exprCtx));
         const safeUrl = validateOutboundUrl(rawUrl, { allowLocalMcpPath: true });
@@ -387,7 +480,9 @@ export async function executeWorkflowNode(
           }
         }
 
-        const headers: Record<string, string> = {};
+        const headers: Record<string, string> = {
+          'User-Agent': 'Kshri-Flow/1.0',
+        };
         if (typeof cfg.headersJson === 'string' && cfg.headersJson.trim()) {
           const parsedH = resolveExpressionsDeep(JSON.parse(cfg.headersJson) as Record<string, unknown>, exprCtx);
           for (const [k, v] of Object.entries(parsedH)) {
@@ -395,7 +490,6 @@ export async function executeWorkflowNode(
           }
         }
 
-        // Inject Credential Vault secrets server-side only
         if (cred) {
           if (cred.type === 'bearer_token' && cred.secrets.token) {
             headers.Authorization = `Bearer ${cred.secrets.token}`;
@@ -423,7 +517,9 @@ export async function executeWorkflowNode(
         const contentType = res.headers.get('content-type') || '';
         const body = contentType.includes('application/json') ? await res.json() : await res.text();
         if (!res.ok) {
-          throw new Error(`HTTP ${res.status} ${res.statusText}: ${typeof body === 'string' ? body.slice(0, 300) : JSON.stringify(body).slice(0, 300)}`);
+          throw new Error(
+            `HTTP ${res.status} ${res.statusText}: ${typeof body === 'string' ? body.slice(0, 300) : JSON.stringify(body).slice(0, 300)}`
+          );
         }
 
         out.push({
@@ -432,12 +528,12 @@ export async function executeWorkflowNode(
             url: urlObj.toString(),
             data: body,
           },
+          pairedItem: { item: idx, input: 0 },
         });
       }
       return { items: out };
     }
 
-    // GOOGLE WORKSPACE ACTIONS (REAL API CALLS WITH USER OAUTH BEARER TOKEN)
     case 'gmail_action': {
       const token = ctx.workspaceAccessToken;
       if (!token) {
@@ -446,8 +542,9 @@ export async function executeWorkflowNode(
       const operation = String(cfg.operation || 'search');
       const out: ExecutionItem[] = [];
 
-      for (const item of items) {
-        const exprCtx = buildExprContext(item, items, ctx.nodeOutputs);
+      for (let idx = 0; idx < items.length; idx++) {
+        const item = items[idx];
+        const exprCtx = buildExprContext(item, idx, items, ctx, node.id);
         if (operation === 'send') {
           const to = String(evaluateExpressionString(String(cfg.to || ''), exprCtx));
           const subject = String(evaluateExpressionString(String(cfg.subject || ''), exprCtx));
@@ -464,7 +561,10 @@ export async function executeWorkflowNode(
           });
           const data = (await res.json()) as Record<string, unknown>;
           if (!res.ok) throw new Error(`Gmail API error (${res.status}): ${JSON.stringify(data)}`);
-          out.push({ json: { sent: true, to, subject, messageId: data.id, threadId: data.threadId } });
+          out.push({
+            json: { sent: true, to, subject, messageId: data.id, threadId: data.threadId },
+            pairedItem: { item: idx, input: 0 },
+          });
         } else {
           const query = String(evaluateExpressionString(String(cfg.query || 'is:unread'), exprCtx));
           const maxResults = Math.min(Number(cfg.maxResults || 5), 25);
@@ -476,7 +576,10 @@ export async function executeWorkflowNode(
           });
           const data = (await res.json()) as Record<string, unknown>;
           if (!res.ok) throw new Error(`Gmail API error (${res.status}): ${JSON.stringify(data)}`);
-          out.push({ json: { query, resultSizeEstimate: data.resultSizeEstimate, messages: data.messages || [] } });
+          out.push({
+            json: { query, resultSizeEstimate: data.resultSizeEstimate, messages: data.messages || [] },
+            pairedItem: { item: idx, input: 0 },
+          });
         }
       }
       return { items: out };
@@ -490,8 +593,9 @@ export async function executeWorkflowNode(
       const operation = String(cfg.operation || 'read');
       const out: ExecutionItem[] = [];
 
-      for (const item of items) {
-        const exprCtx = buildExprContext(item, items, ctx.nodeOutputs);
+      for (let idx = 0; idx < items.length; idx++) {
+        const item = items[idx];
+        const exprCtx = buildExprContext(item, idx, items, ctx, node.id);
         const spreadsheetId = String(evaluateExpressionString(String(cfg.spreadsheetId || ''), exprCtx)).trim();
         const range = String(evaluateExpressionString(String(cfg.range || 'A1:F20'), exprCtx)).trim();
         if (!spreadsheetId) {
@@ -514,7 +618,10 @@ export async function executeWorkflowNode(
           );
           const data = (await res.json()) as Record<string, unknown>;
           if (!res.ok) throw new Error(`Google Sheets API error (${res.status}): ${JSON.stringify(data)}`);
-          out.push({ json: { appended: true, spreadsheetId, updates: data.updates } });
+          out.push({
+            json: { appended: true, spreadsheetId, updates: data.updates },
+            pairedItem: { item: idx, input: 0 },
+          });
         } else {
           const res = await fetch(
             `https://sheets.googleapis.com/v4/spreadsheets/${encodeURIComponent(spreadsheetId)}/values/${encodeURIComponent(range)}`,
@@ -524,7 +631,10 @@ export async function executeWorkflowNode(
           );
           const data = (await res.json()) as Record<string, unknown>;
           if (!res.ok) throw new Error(`Google Sheets API error (${res.status}): ${JSON.stringify(data)}`);
-          out.push({ json: { spreadsheetId, range: data.range, rows: data.values || [] } });
+          out.push({
+            json: { spreadsheetId, range: data.range, rows: data.values || [] },
+            pairedItem: { item: idx, input: 0 },
+          });
         }
       }
       return { items: out };
@@ -538,12 +648,13 @@ export async function executeWorkflowNode(
       const operation = String(cfg.operation || 'list');
       const out: ExecutionItem[] = [];
 
-      for (const item of items) {
-        const exprCtx = buildExprContext(item, items, ctx.nodeOutputs);
+      for (let idx = 0; idx < items.length; idx++) {
+        const item = items[idx];
+        const exprCtx = buildExprContext(item, idx, items, ctx, node.id);
         if (operation === 'create') {
-          const fileName = String(evaluateExpressionString(String(cfg.fileName || 'cipher-flow-output.txt'), exprCtx));
+          const fileName = String(evaluateExpressionString(String(cfg.fileName || 'kshri-flow-output.txt'), exprCtx));
           const fileContent = String(evaluateExpressionString(String(cfg.fileContent || ''), exprCtx));
-          const boundary = 'cipher_flow_multipart_boundary';
+          const boundary = 'kshri_flow_multipart_boundary';
           const multipartBody = [
             `--${boundary}`,
             'Content-Type: application/json; charset=UTF-8',
@@ -566,7 +677,7 @@ export async function executeWorkflowNode(
           });
           const data = (await res.json()) as Record<string, unknown>;
           if (!res.ok) throw new Error(`Google Drive API error (${res.status}): ${JSON.stringify(data)}`);
-          out.push({ json: { created: true, file: data } });
+          out.push({ json: { created: true, file: data }, pairedItem: { item: idx, input: 0 } });
         } else {
           const q = String(evaluateExpressionString(String(cfg.query || 'trashed = false'), exprCtx));
           const pageSize = Math.min(Number(cfg.pageSize || 10), 50);
@@ -579,7 +690,7 @@ export async function executeWorkflowNode(
           });
           const data = (await res.json()) as Record<string, unknown>;
           if (!res.ok) throw new Error(`Google Drive API error (${res.status}): ${JSON.stringify(data)}`);
-          out.push({ json: { files: data.files || [] } });
+          out.push({ json: { files: data.files || [] }, pairedItem: { item: idx, input: 0 } });
         }
       }
       return { items: out };
@@ -594,10 +705,11 @@ export async function executeWorkflowNode(
       const calendarId = encodeURIComponent(String(cfg.calendarId || 'primary'));
       const out: ExecutionItem[] = [];
 
-      for (const item of items) {
-        const exprCtx = buildExprContext(item, items, ctx.nodeOutputs);
+      for (let idx = 0; idx < items.length; idx++) {
+        const item = items[idx];
+        const exprCtx = buildExprContext(item, idx, items, ctx, node.id);
         if (operation === 'create') {
-          const summary = String(evaluateExpressionString(String(cfg.summary || 'Cipher Flow Event'), exprCtx));
+          const summary = String(evaluateExpressionString(String(cfg.summary || 'Kshri Flow Event'), exprCtx));
           const description = String(evaluateExpressionString(String(cfg.description || ''), exprCtx));
           const startIso = String(evaluateExpressionString(String(cfg.startIso || new Date().toISOString()), exprCtx));
           const startDate = new Date(startIso);
@@ -618,7 +730,10 @@ export async function executeWorkflowNode(
           });
           const data = (await res.json()) as Record<string, unknown>;
           if (!res.ok) throw new Error(`Google Calendar API error (${res.status}): ${JSON.stringify(data)}`);
-          out.push({ json: { created: true, eventId: data.id, htmlLink: data.htmlLink, summary } });
+          out.push({
+            json: { created: true, eventId: data.id, htmlLink: data.htmlLink, summary },
+            pairedItem: { item: idx, input: 0 },
+          });
         } else {
           const maxResults = Math.min(Number(cfg.maxResults || 10), 25);
           const url = new URL(`https://www.googleapis.com/calendar/v3/calendars/${calendarId}/events`);
@@ -631,7 +746,7 @@ export async function executeWorkflowNode(
           });
           const data = (await res.json()) as Record<string, unknown>;
           if (!res.ok) throw new Error(`Google Calendar API error (${res.status}): ${JSON.stringify(data)}`);
-          out.push({ json: { events: data.items || [] } });
+          out.push({ json: { events: data.items || [] }, pairedItem: { item: idx, input: 0 } });
         }
       }
       return { items: out };
@@ -642,8 +757,9 @@ export async function executeWorkflowNode(
       const provider = String(cfg.provider || 'slack');
       const out: ExecutionItem[] = [];
 
-      for (const item of items) {
-        const exprCtx = buildExprContext(item, items, ctx.nodeOutputs);
+      for (let idx = 0; idx < items.length; idx++) {
+        const item = items[idx];
+        const exprCtx = buildExprContext(item, idx, items, ctx, node.id);
         const message = String(evaluateExpressionString(String(cfg.message || ''), exprCtx));
         const rawWebhook = String(cfg.webhookUrl || cred?.secrets.webhookUrl || '').trim();
 
@@ -660,7 +776,7 @@ export async function executeWorkflowNode(
           });
           const data = await res.json();
           if (!res.ok) throw new Error(`Telegram API error: ${JSON.stringify(data)}`);
-          out.push({ json: { provider: 'telegram', delivered: true, response: data } });
+          out.push({ json: { provider: 'telegram', delivered: true, response: data }, pairedItem: { item: idx, input: 0 } });
         } else {
           if (!rawWebhook) {
             throw new Error(`${provider} Webhook URL is required (or attach a Credential Vault secret).`);
@@ -674,7 +790,10 @@ export async function executeWorkflowNode(
           });
           const text = await res.text();
           if (!res.ok) throw new Error(`${provider} webhook failed (${res.status}): ${text}`);
-          out.push({ json: { provider, delivered: true, statusCode: res.status, response: text } });
+          out.push({
+            json: { provider, delivered: true, statusCode: res.status, response: text },
+            pairedItem: { item: idx, input: 0 },
+          });
         }
       }
       return { items: out };
@@ -698,15 +817,19 @@ export async function executeWorkflowNode(
       });
 
       const out: ExecutionItem[] = [];
-      for (const item of items) {
-        const exprCtx = buildExprContext(item, items, ctx.nodeOutputs);
+      for (let idx = 0; idx < items.length; idx++) {
+        const item = items[idx];
+        const exprCtx = buildExprContext(item, idx, items, ctx, node.id);
         const info = await transporter.sendMail({
           from: String(evaluateExpressionString(String(cfg.from || user), exprCtx)),
           to: String(evaluateExpressionString(String(cfg.to || ''), exprCtx)),
-          subject: String(evaluateExpressionString(String(cfg.subject || 'Cipher Flow Notification'), exprCtx)),
+          subject: String(evaluateExpressionString(String(cfg.subject || 'Kshri Flow Notification'), exprCtx)),
           text: String(evaluateExpressionString(String(cfg.text || ''), exprCtx)),
         });
-        out.push({ json: { sent: true, messageId: info.messageId, accepted: info.accepted } });
+        out.push({
+          json: { sent: true, messageId: info.messageId, accepted: info.accepted },
+          pairedItem: { item: idx, input: 0 },
+        });
       }
       return { items: out };
     }
@@ -722,8 +845,9 @@ export async function executeWorkflowNode(
       const safeBase = validateOutboundUrl(endpointUrl);
       const out: ExecutionItem[] = [];
 
-      for (const item of items) {
-        const exprCtx = buildExprContext(item, items, ctx.nodeOutputs);
+      for (let idx = 0; idx < items.length; idx++) {
+        const item = items[idx];
+        const exprCtx = buildExprContext(item, idx, items, ctx, node.id);
         const filterQuery = String(evaluateExpressionString(String(cfg.filterQuery || 'select=*&limit=10'), exprCtx));
         const headers: Record<string, string> = {
           'Content-Type': 'application/json',
@@ -747,7 +871,7 @@ export async function executeWorkflowNode(
         const res = await fetchWithRetry(url, init, 1);
         const data = await res.json();
         if (!res.ok) throw new Error(`Database query failed (${res.status}): ${JSON.stringify(data)}`);
-        out.push({ json: { table, operation, rows: data } });
+        out.push({ json: { table, operation, rows: data }, pairedItem: { item: idx, input: 0 } });
       }
       return { items: out };
     }
@@ -756,7 +880,6 @@ export async function executeWorkflowNode(
     // AI & AGENTIC NODES
     // -----------------------------------------------------------------------
     case 'ai_agent': {
-      // Discover any attached MCP Client Tool sub-nodes connected to this AI Agent's `tool` port
       const toolEdges = ctx.workflow.edges.filter(
         (e) => e.target === node.id && (e.targetHandle === 'tool' || e.sourceHandle === 'tool')
       );
@@ -782,9 +905,10 @@ export async function executeWorkflowNode(
         }
 
         const discovered = await discoverExternalMcpTools({ serverUrl, transport, headers });
-        const selectedSet = Array.isArray(toolNode.config.selectedTools) && toolNode.config.selectedTools.length > 0
-          ? new Set(toolNode.config.selectedTools.map(String))
-          : null;
+        const selectedSet =
+          Array.isArray(toolNode.config.selectedTools) && toolNode.config.selectedTools.length > 0
+            ? new Set(toolNode.config.selectedTools.map(String))
+            : null;
 
         for (const t of discovered) {
           if (selectedSet && !selectedSet.has(t.name)) continue;
@@ -808,8 +932,9 @@ export async function executeWorkflowNode(
       const out: ExecutionItem[] = [];
       const allToolCalls: NodeExecutionOutcome['toolCalls'] = [];
 
-      for (const item of items) {
-        const exprCtx = buildExprContext(item, items, ctx.nodeOutputs);
+      for (let idx = 0; idx < items.length; idx++) {
+        const item = items[idx];
+        const exprCtx = buildExprContext(item, idx, items, ctx, node.id);
         const systemPrompt = String(evaluateExpressionString(String(cfg.systemPrompt || ''), exprCtx));
         const userPrompt = String(evaluateExpressionString(String(cfg.userPrompt || ''), exprCtx));
         const enforceJsonSchema = Boolean(cfg.enforceJsonSchema);
@@ -846,6 +971,7 @@ export async function executeWorkflowNode(
               },
               toolCalls: agentRes.toolCalls,
             },
+            pairedItem: { item: idx, input: 0 },
           });
         } else {
           out.push({
@@ -854,6 +980,7 @@ export async function executeWorkflowNode(
               model: agentRes.model,
               toolCalls: agentRes.toolCalls,
             },
+            pairedItem: { item: idx, input: 0 },
           });
         }
       }
@@ -863,8 +990,9 @@ export async function executeWorkflowNode(
 
     case 'llm_chain': {
       const out: ExecutionItem[] = [];
-      for (const item of items) {
-        const exprCtx = buildExprContext(item, items, ctx.nodeOutputs);
+      for (let idx = 0; idx < items.length; idx++) {
+        const item = items[idx];
+        const exprCtx = buildExprContext(item, idx, items, ctx, node.id);
         const prompt = String(evaluateExpressionString(String(cfg.prompt || ''), exprCtx));
         const taskMode = (['generate', 'classify', 'summarize'].includes(String(cfg.taskMode))
           ? String(cfg.taskMode)
@@ -876,7 +1004,7 @@ export async function executeWorkflowNode(
           prompt,
           categories: String(cfg.categories || ''),
         });
-        out.push({ json: { ...item.json, ...result } });
+        out.push({ json: { ...item.json, ...result }, pairedItem: { item: idx, input: 0 } });
       }
       return { items: out };
     }
@@ -888,7 +1016,6 @@ export async function executeWorkflowNode(
       const topK = Math.max(1, Math.min(Number(cfg.topK || 3), 20));
       const out: ExecutionItem[] = [];
 
-      // Auto-index seed document if namespace is empty and seedDocument is provided
       const existingDocs = await store.listVectorDocuments(ctx.ownerId, namespace);
       if (existingDocs.length === 0 && typeof cfg.seedDocument === 'string' && cfg.seedDocument.trim()) {
         const seedChunks = chunkText(cfg.seedDocument.trim(), chunkSize);
@@ -906,8 +1033,9 @@ export async function executeWorkflowNode(
         }
       }
 
-      for (const item of items) {
-        const exprCtx = buildExprContext(item, items, ctx.nodeOutputs);
+      for (let idx = 0; idx < items.length; idx++) {
+        const item = items[idx];
+        const exprCtx = buildExprContext(item, idx, items, ctx, node.id);
         const text = String(evaluateExpressionString(String(cfg.textExpression || ''), exprCtx)).trim();
 
         if (operation === 'upsert') {
@@ -925,7 +1053,10 @@ export async function executeWorkflowNode(
               createdAt: new Date().toISOString(),
             });
           }
-          out.push({ json: { namespace, operation: 'upsert', chunksIndexed: chunks.length } });
+          out.push({
+            json: { namespace, operation: 'upsert', chunksIndexed: chunks.length },
+            pairedItem: { item: idx, input: 0 },
+          });
         } else {
           const queryText = text || 'overview';
           const [queryEmbedding] = await embedTextGemini([queryText]);
@@ -947,6 +1078,7 @@ export async function executeWorkflowNode(
               namespace,
               matches: scored,
             },
+            pairedItem: { item: idx, input: 0 },
           });
         }
       }
@@ -966,7 +1098,7 @@ export async function executeWorkflowNode(
       }
       const tools = await discoverExternalMcpTools({ serverUrl, transport, headers });
       return {
-        items: [{ json: { serverUrl, transport, toolCount: tools.length, tools } }],
+        items: [{ json: { serverUrl, transport, toolCount: tools.length, tools }, pairedItem: { item: 0, input: 0 } }],
       };
     }
 

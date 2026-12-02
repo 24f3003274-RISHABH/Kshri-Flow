@@ -96,7 +96,7 @@ export const NODE_CATALOG: NodeCatalogEntry[] = [
     defaultConfig: {
       path: 'incoming-hook',
       httpMethod: 'POST',
-      hmacHeader: 'x-cipher-signature',
+      hmacHeader: 'x-kshri-signature',
       requireHmac: false,
       responseMode: 'immediate',
     },
@@ -128,7 +128,7 @@ export const NODE_CATALOG: NodeCatalogEntry[] = [
     hasInput: false,
     outputs: [{ id: 'main', label: 'Out' }],
     defaultConfig: {
-      welcomeMessage: 'Cipher Flow Agent ready. Ask a question or trigger a tool.',
+      welcomeMessage: 'Kshri Flow Agent ready. Ask a question or trigger a tool.',
       visibility: 'private',
       sessionWindow: 10,
     },
@@ -143,10 +143,10 @@ export const NODE_CATALOG: NodeCatalogEntry[] = [
     hasInput: false,
     outputs: [{ id: 'main', label: 'Tool' }],
     defaultConfig: {
-      serverId: 'cf-mcp-default',
-      serverName: 'Cipher Flow Automation Server',
-      toolName: 'run_cipher_workflow',
-      toolDescription: 'Executes the connected Cipher Flow automation pipeline with structured parameters.',
+      serverId: 'kf-mcp-default',
+      serverName: 'Kshri Flow Automation Server',
+      toolName: 'run_kshri_workflow',
+      toolDescription: 'Executes the connected Kshri Flow automation pipeline with structured parameters.',
       inputSchemaJson: JSON.stringify(
         {
           type: 'object',
@@ -318,7 +318,7 @@ export const NODE_CATALOG: NodeCatalogEntry[] = [
     hasInput: true,
     outputs: [{ id: 'main', label: 'Out' }],
     defaultConfig: {
-      code: `// Transform incoming items inside a sandboxed VM\nreturn items.map((item, idx) => ({\n  json: {\n    ...item.json,\n    index: idx,\n    enrichedBy: 'cipher-flow-js',\n    timestamp: new Date().toISOString(),\n  },\n}));`,
+      code: `// Transform incoming items inside a sandboxed VM\nreturn items.map((item, idx) => ({\n  json: {\n    ...item.json,\n    index: idx,\n    enrichedBy: 'kshri-flow-js',\n    timestamp: new Date().toISOString(),\n  },\n  pairedItem: { item: idx, input: 0 },\n}));`,
     },
   },
 
@@ -357,7 +357,7 @@ export const NODE_CATALOG: NodeCatalogEntry[] = [
       query: 'is:unread',
       maxResults: 5,
       to: '{{ $json.email }}',
-      subject: 'Cipher Flow Automated Follow-up',
+      subject: 'Kshri Flow Automated Follow-up',
       body: 'Hello {{ $json.company }}, your request has been processed.',
     },
   },
@@ -390,7 +390,7 @@ export const NODE_CATALOG: NodeCatalogEntry[] = [
       operation: 'list',
       query: "trashed = false",
       pageSize: 10,
-      fileName: 'cipher-flow-report.txt',
+      fileName: 'kshri-flow-report.txt',
       fileContent: '{{ JSON.stringify($json, null, 2) }}',
     },
   },
@@ -408,7 +408,7 @@ export const NODE_CATALOG: NodeCatalogEntry[] = [
       calendarId: 'primary',
       maxResults: 10,
       summary: 'Follow-up: {{ $json.company }}',
-      description: 'Scheduled via Cipher Flow workflow.',
+      description: 'Scheduled via Kshri Flow workflow.',
       startIso: '{{ $now }}',
       durationMinutes: 30,
     },
@@ -427,7 +427,7 @@ export const NODE_CATALOG: NodeCatalogEntry[] = [
       provider: 'slack',
       webhookUrl: '',
       telegramChatId: '',
-      message: 'Cipher Flow Alert: {{ $json.summary || $json.company || "Workflow completed" }}',
+      message: 'Kshri Flow Alert: {{ $json.summary || $json.company || "Workflow completed" }}',
     },
   },
   {
@@ -444,10 +444,10 @@ export const NODE_CATALOG: NodeCatalogEntry[] = [
       host: 'smtp.example.com',
       port: 587,
       secure: false,
-      from: 'automations@cipherflow.dev',
+      from: 'automations@kshriflow.dev',
       to: '{{ $json.email }}',
       subject: 'Workflow Notification',
-      text: '{{ $json.message || "Automated message from Cipher Flow" }}',
+      text: '{{ $json.message || "Automated message from Kshri Flow" }}',
     },
   },
   {
@@ -487,7 +487,7 @@ export const NODE_CATALOG: NodeCatalogEntry[] = [
     defaultConfig: {
       model: 'gemini-4-hydrogen',
       systemPrompt:
-        'You are an autonomous enterprise automation agent inside Cipher Flow. Use attached MCP tools whenever factual or external data is needed, then produce a crisp, structured result.',
+        'You are an autonomous enterprise automation agent inside Kshri Flow. Use attached MCP tools whenever factual or external data is needed, then produce a crisp, structured result.',
       userPrompt: '{{ $json.message || $json.query || JSON.stringify($json) }}',
       enforceJsonSchema: false,
       responseSchemaJson: JSON.stringify(
@@ -542,7 +542,7 @@ export const NODE_CATALOG: NodeCatalogEntry[] = [
       chunkSize: 500,
       topK: 3,
       seedDocument:
-        'Cipher Flow Enterprise SLA guarantees 99.95% uptime, AES-256-GCM encrypted credentials, and native Streamable HTTP MCP orchestration.',
+        'Kshri Flow Enterprise SLA guarantees 99.95% uptime, AES-256-GCM encrypted credentials, and native Streamable HTTP MCP orchestration.',
     },
   },
 

@@ -29,7 +29,7 @@ export function extractMcpToolsFromWorkflow(workflow: WorkflowGraph): McpToolInf
       .replace(/[^a-z0-9_]/g, '_')
       .slice(0, 60);
     const description = String(
-      trig.config.toolDescription || workflow.description || `Execute Cipher Flow workflow "${workflow.name}"`
+      trig.config.toolDescription || workflow.description || `Execute Kshri Flow workflow "${workflow.name}"`
     );
 
     let inputSchema: Record<string, unknown> = {
@@ -82,7 +82,7 @@ export function extractMcpToolsFromWorkflow(workflow: WorkflowGraph): McpToolInf
 }
 
 /**
- * Handles incoming Streamable HTTP MCP requests for any user-exposed Cipher Flow MCP Server
+ * Handles incoming Streamable HTTP MCP requests for any user-exposed Kshri Flow MCP Server
  * at `/api/mcp/server/:serverId`, authenticated via Bearer API key.
  */
 export async function handleWorkflowMcpServerRequest(
@@ -139,7 +139,7 @@ export async function handleWorkflowMcpServerRequest(
 
   const tools = extractMcpToolsFromWorkflow(workflow);
   const mcpServer = new Server(
-    { name: endpoint.name || 'cipher-flow-mcp-server', version: '1.0.0' },
+    { name: endpoint.name || 'kshri-flow-mcp-server', version: '1.0.0' },
     { capabilities: { tools: {} } }
   );
 
@@ -216,7 +216,7 @@ export async function handleWorkflowMcpServerRequest(
  */
 export async function handleBuiltInDemoMcpServer(req: Request, res: Response): Promise<void> {
   const mcpServer = new Server(
-    { name: 'cipher-flow-reference-mcp', version: '1.0.0' },
+    { name: 'kshri-flow-reference-mcp', version: '1.0.0' },
     { capabilities: { tools: {} } }
   );
 
@@ -333,7 +333,7 @@ export async function handleBuiltInDemoMcpServer(req: Request, res: Response): P
         const ghRes = await fetch(`https://api.github.com/repos/${repoSlug}`, {
           headers: {
             Accept: 'application/vnd.github+json',
-            'User-Agent': 'cipher-flow-mcp-tool',
+            'User-Agent': 'kshri-flow-mcp-tool',
           },
         });
         if (!ghRes.ok) {
@@ -403,7 +403,7 @@ async function withMcpClient<T>(
   const targetUrl = new URL(safeUrl);
 
   const client = new Client(
-    { name: 'cipher-flow-mcp-client', version: '1.0.0' },
+    { name: 'kshri-flow-mcp-client', version: '1.0.0' },
     { capabilities: {} }
   );
 

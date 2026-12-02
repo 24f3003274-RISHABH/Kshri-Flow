@@ -22,6 +22,8 @@ import {
 import { store } from './server/storageAdapter';
 import { executionBus, workflowRunner } from './server/workflowRunner';
 import { cronManager } from './server/cronManager';
+import { webhookRegistry } from './server/webhookRegistry';
+import { evaluateExpressionString, type NodeLineageRecord } from './server/expressionEngine';
 import {
   discoverExternalMcpTools,
   extractMcpToolsFromWorkflow,
@@ -36,9 +38,73 @@ const IS_PROD = process.env.NODE_ENV === 'production';
 // Webhook "Listen for Test Event" active listener registry
 const webhookTestListeners = new Map<string, { workflowId: string; path: string; expiresAt: number }>();
 
+async function syncWorkflowMcpEndpoints(
+  workflow: WorkflowGraph
+): Promise<Array<McpEndpointRecord & { generatedApiKey?: string }>> {
+  const mcpTriggers = workflow.nodes.filter((n) => n.type === 'mcp_server_trigger');
+  const tools = extractMcpToolsFromWorkflow(workflow);
+  const syncedEndpoints: Array<McpEndpointRecord & { generatedApiKey?: string }> = [];
+
+  for (const trig of mcpTriggers) {
+    const serverId = String(trig.config.serverId || `mcp_${workflow.id}`).replace(/[^a-zA-Z0-9_-]/g, '-');
+    const existing = await store.getMcpEndpoint(serverId);
+    let generatedApiKey: string | undefined;
+    let apiKeyHash = existing?.apiKeyHash || '';
+    let keyPrefix = existing?.keyPrefix || '';
+
+    if (!apiKeyHash) {
+      const generated = generateApiKey('kf_mcp');
+      generatedApiKey = generated.plaintext;
+      apiKeyHash = generated.hash;
+      keyPrefix = generated.keyPrefix;
+    }
+
+    const record: McpEndpointRecord = {
+      id: serverId,
+      ownerId: workflow.ownerId,
+      workflowId: workflow.id,
+      name: String(trig.config.serverName || workflow.name),
+      description: String(trig.config.toolDescription || workflow.description || ''),
+      active: workflow.active,
+      apiKeyHash,
+      keyPrefix,
+      tools,
+      createdAt: existing?.createdAt || new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+    };
+
+    await store.upsertMcpEndpoint(record);
+    syncedEndpoints.push(generatedApiKey ? { ...record, generatedApiKey } : record);
+  }
+
+  return syncedEndpoints;
+}
+
 async function bootstrap(): Promise<void> {
+  // Hydrate persistent database and automatically restore all active Cron schedules,
+  // live Webhook listeners, and MCP Server endpoints so active workflows survive restarts.
+  await store.init();
+  const activeWorkflows = await store.listAllActiveWorkflows();
+  let restoredMcpCount = 0;
+  for (const wf of activeWorkflows) {
+    cronManager.syncWorkflow(wf);
+    webhookRegistry.syncWorkflow(wf);
+    const eps = await syncWorkflowMcpEndpoints(wf);
+    restoredMcpCount += eps.length;
+  }
+  console.log(
+    `[Kshri Flow] Restored ${activeWorkflows.length} active workflow(s) (${cronManager.getActiveJobCount()} cron schedules, ${webhookRegistry.getActiveCount()} webhooks, ${restoredMcpCount} MCP endpoints)`
+  );
+
   const app = express();
   const server = http.createServer(app);
+
+  // Kshri Flow platform API headers
+  app.use((_req, res, next) => {
+    res.setHeader('X-Powered-By', 'Kshri-Flow/1.0');
+    res.setHeader('X-Kshri-Flow-Version', '1.0.0');
+    next();
+  });
 
   // Capture raw body for HMAC webhook verification alongside parsed JSON
   app.use(
@@ -119,51 +185,99 @@ async function bootstrap(): Promise<void> {
 
       await store.upsertWorkflow(workflow);
       cronManager.syncWorkflow(workflow);
-
-      // Sync MCP Server Trigger endpoints automatically
-      const mcpTriggers = workflow.nodes.filter((n) => n.type === 'mcp_server_trigger');
-      const tools = extractMcpToolsFromWorkflow(workflow);
-      const syncedEndpoints: Array<McpEndpointRecord & { generatedApiKey?: string }> = [];
-
-      for (const trig of mcpTriggers) {
-        const serverId = String(trig.config.serverId || `mcp_${workflow.id}`).replace(/[^a-zA-Z0-9_-]/g, '-');
-        const existing = await store.getMcpEndpoint(serverId);
-        let generatedApiKey: string | undefined;
-        let apiKeyHash = existing?.apiKeyHash || '';
-        let keyPrefix = existing?.keyPrefix || '';
-
-        if (!apiKeyHash) {
-          const generated = generateApiKey('cf_mcp');
-          generatedApiKey = generated.plaintext;
-          apiKeyHash = generated.hash;
-          keyPrefix = generated.keyPrefix;
-        }
-
-        const record: McpEndpointRecord = {
-          id: serverId,
-          ownerId: workflow.ownerId,
-          workflowId: workflow.id,
-          name: String(trig.config.serverName || workflow.name),
-          description: String(trig.config.toolDescription || workflow.description || ''),
-          active: workflow.active,
-          apiKeyHash,
-          keyPrefix,
-          tools,
-          createdAt: existing?.createdAt || new Date().toISOString(),
-          updatedAt: new Date().toISOString(),
-        };
-
-        await store.upsertMcpEndpoint(record);
-        syncedEndpoints.push(generatedApiKey ? { ...record, generatedApiKey } : record);
-      }
+      webhookRegistry.syncWorkflow(workflow);
+      const syncedEndpoints = await syncWorkflowMcpEndpoints(workflow);
 
       res.json({
         synced: true,
         activeCronJobs: cronManager.getActiveJobCount(),
+        activeWebhooks: webhookRegistry.getActiveCount(),
         mcpEndpoints: syncedEndpoints,
       });
     } catch (err) {
       res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  app.delete('/api/workflows/:workflowId', async (req: Request, res: Response) => {
+    try {
+      const { workflowId } = req.params;
+      cronManager.disarmWorkflow(workflowId);
+      webhookRegistry.disarmWorkflow(workflowId);
+      await store.deleteWorkflow(workflowId);
+      res.json({ deleted: true, workflowId });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : String(err) });
+    }
+  });
+
+  // Live Persistent Cron & Webhook Registry Inspection
+  app.get('/api/system/registry', (req: Request, res: Response) => {
+    const ownerId = String(req.query.ownerId || '').trim();
+    res.json({
+      platform: 'Kshri Flow',
+      version: '1.0.0',
+      storageDriver: store.driverName,
+      activeCronJobs: ownerId ? cronManager.listJobsByOwner(ownerId) : cronManager.listAll(),
+      activeWebhooks: ownerId ? webhookRegistry.listByOwner(ownerId) : webhookRegistry.listAll(),
+    });
+  });
+
+  // Sandboxed VM Expression Evaluator (n8n parity verification endpoint)
+  app.post('/api/expressions/evaluate', (req: Request, res: Response) => {
+    try {
+      const {
+        template,
+        inputItems,
+        itemIndex,
+        nodeOutputs,
+        lineageById,
+        parentNodeId,
+        variables,
+      } = req.body as {
+        template?: string;
+        inputItems?: ExecutionItem[];
+        itemIndex?: number;
+        nodeOutputs?: Record<string, ExecutionItem[]>;
+        lineageById?: Record<string, NodeLineageRecord>;
+        parentNodeId?: string;
+        variables?: Record<string, string>;
+      };
+
+      if (typeof template !== 'string') {
+        res.status(400).json({ ok: false, error: 'template string is required.' });
+        return;
+      }
+
+      const items = Array.isArray(inputItems) && inputItems.length > 0 ? inputItems : [{ json: {} }];
+      const idx = Math.max(0, Math.min(Number(itemIndex || 0), items.length - 1));
+      const nowIso = new Date().toISOString();
+
+      const value = evaluateExpressionString(template, {
+        $json: items[idx]?.json || {},
+        $binary: items[idx]?.binary,
+        $items: items,
+        $itemIndex: idx,
+        parentNodeId,
+        lineageById,
+        nodeOutputs: nodeOutputs || {},
+        $now: nowIso,
+        $today: nowIso.slice(0, 10),
+        $vars: variables || {},
+      });
+
+      const preview =
+        value === undefined
+          ? 'undefined'
+          : value === null
+            ? 'null'
+            : typeof value === 'object'
+              ? JSON.stringify(value)
+              : String(value);
+
+      res.json({ ok: true, value, preview });
+    } catch (err) {
+      res.status(200).json({ ok: false, error: err instanceof Error ? err.message : String(err) });
     }
   });
 
@@ -202,6 +316,7 @@ async function bootstrap(): Promise<void> {
         : authHeader.trim() || undefined;
 
       const executionId = `exec_${crypto.randomBytes(6).toString('hex')}`;
+      res.setHeader('X-Kshri-Flow-Execution-Id', executionId);
 
       if (asyncMode) {
         workflowRunner
@@ -214,7 +329,7 @@ async function bootstrap(): Promise<void> {
             workspaceAccessToken,
             executionId,
           })
-          .catch((err) => console.error('[WorkflowRunner] Async execution failed:', err));
+          .catch((err) => console.error('[Kshri Flow WorkflowRunner] Async execution failed:', err));
         res.json({ executionId, status: 'running' });
         return;
       }
@@ -240,12 +355,14 @@ async function bootstrap(): Promise<void> {
   // ---------------------------------------------------------------------------
   app.post('/api/nodes/test-step', async (req: Request, res: Response) => {
     try {
-      const { workflow, nodeId, ownerId, inputItems, nodeOutputs, credentials } = req.body as {
+      const { workflow, nodeId, ownerId, inputItems, nodeOutputs, lineageById, parentNodeId, credentials } = req.body as {
         workflow?: WorkflowGraph;
         nodeId?: string;
         ownerId?: string;
         inputItems?: ExecutionItem[];
         nodeOutputs?: Record<string, ExecutionItem[]>;
+        lineageById?: Record<string, NodeLineageRecord>;
+        parentNodeId?: string;
         credentials?: CredentialRecord[];
       };
 
@@ -273,6 +390,8 @@ async function bootstrap(): Promise<void> {
         ownerId,
         inputItems: inputItems || [{ json: {} }],
         nodeOutputs: nodeOutputs || {},
+        lineageById,
+        parentNodeId,
         workspaceAccessToken,
       });
 
@@ -372,6 +491,7 @@ async function bootstrap(): Promise<void> {
     try {
       const { workflowId, hookPath } = req.params;
       const cleanPath = hookPath.replace(/^\/+/, '');
+      const registeredListener = webhookRegistry.getListener(workflowId, cleanPath);
       const workflow = await store.getWorkflow(workflowId);
       if (!workflow) {
         res.status(404).json({ error: `Workflow "${workflowId}" not found.` });
@@ -404,7 +524,7 @@ async function bootstrap(): Promise<void> {
         }
         const secrets = decryptSecretPayload(cred.encryptedPayload);
         const secret = secrets.secret || secrets.apiKey || secrets.token || '';
-        const sigHeaderName = String(hookNode.config.hmacHeader || 'x-cipher-signature').toLowerCase();
+        const sigHeaderName = String(hookNode.config.hmacHeader || 'x-kshri-signature').toLowerCase();
         const sigHeader = String(req.headers[sigHeaderName] || '');
         const rawBody = (req as Request & { rawBody?: string }).rawBody || JSON.stringify(req.body || {});
         if (!sigHeader || !verifyHmacSha256(rawBody, sigHeader, secret)) {
@@ -439,7 +559,7 @@ async function bootstrap(): Promise<void> {
         } satisfies LiveExecutionEvent);
       }
 
-      if (!workflow.active && !isTestListen) {
+      if (!workflow.active && !registeredListener && !isTestListen) {
         res.status(503).json({
           error: 'Workflow is currently Inactive. Toggle Active or enable "Listen for Test Event" in the Webhook Trigger node.',
         });
@@ -454,6 +574,7 @@ async function bootstrap(): Promise<void> {
         triggerPayload: payload,
       });
 
+      res.setHeader('X-Kshri-Flow-Execution-Id', execution.id);
       const lastLog = execution.nodeLogs[execution.nodeLogs.length - 1];
       res.status(execution.status === 'error' ? 500 : 200).json({
         executionId: execution.id,
@@ -583,7 +704,7 @@ async function bootstrap(): Promise<void> {
       res.status(404).json({ error: 'MCP Server endpoint not found.' });
       return;
     }
-    const generated = generateApiKey('cf_mcp');
+    const generated = generateApiKey('kf_mcp');
     const updated: McpEndpointRecord = {
       ...existing,
       apiKeyHash: generated.hash,
@@ -697,11 +818,11 @@ async function bootstrap(): Promise<void> {
   }
 
   server.listen(PORT, '0.0.0.0', () => {
-    console.log(`[Cipher Flow] Full-stack engine listening on http://0.0.0.0:${PORT} (storage: ${store.driverName})`);
+    console.log(`[Kshri Flow] Full-stack engine listening on http://0.0.0.0:${PORT} (storage: ${store.driverName})`);
   });
 }
 
 bootstrap().catch((err) => {
-  console.error('[Cipher Flow] Fatal boot error:', err);
+  console.error('[Kshri Flow] Fatal boot error:', err);
   process.exit(1);
 });

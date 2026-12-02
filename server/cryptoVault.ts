@@ -51,7 +51,7 @@ export function maskSecretValue(secret: string): string {
   return `${trimmed.slice(0, 4)}••••${trimmed.slice(-4)}`;
 }
 
-export function generateApiKey(prefix = 'cf_mcp'): { plaintext: string; hash: string; keyPrefix: string } {
+export function generateApiKey(prefix = 'kf_mcp'): { plaintext: string; hash: string; keyPrefix: string } {
   const token = crypto.randomBytes(24).toString('hex');
   const plaintext = `${prefix}_${token}`;
   const hash = hashApiKey(plaintext);

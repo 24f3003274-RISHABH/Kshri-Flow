@@ -24,7 +24,7 @@ export interface CanvasNodeData extends Record<string, unknown> {
   onUpdateSticky?: (id: string, title: string, content: string) => void;
 }
 
-export const CipherFlowNode = memo(({ data, selected }: NodeProps) => {
+export const KshriFlowNode = memo(({ data, selected }: NodeProps) => {
   const nodeData = data as unknown as CanvasNodeData;
   const wfNode = nodeData.workflowNode;
   const catalog = getNodeCatalogEntry(wfNode.type);
@@ -74,7 +74,7 @@ export const CipherFlowNode = memo(({ data, selected }: NodeProps) => {
 
   const borderStyle =
     status === 'running'
-      ? 'border-[#00E5FF] cipher-node-running'
+      ? 'border-[#00E5FF] kshri-node-running'
       : status === 'error'
         ? 'border-red-500/80'
         : status === 'success'
@@ -243,7 +243,7 @@ export const CipherFlowNode = memo(({ data, selected }: NodeProps) => {
   );
 });
 
-CipherFlowNode.displayName = 'CipherFlowNode';
+KshriFlowNode.displayName = 'KshriFlowNode';
 
 /**
  * Custom Execution Flow Edge with cyan/violet strokes and live animated data packets.
@@ -290,7 +290,7 @@ export function ExecutionEdge({
       <BaseEdge
         id={id}
         path={edgePath}
-        className={isActive ? 'cipher-edge-flowing' : ''}
+        className={isActive ? 'kshri-edge-flowing' : ''}
         style={{
           stroke: strokeColor,
           strokeWidth: isActive ? 2.5 : isTool ? 2 : 1.75,

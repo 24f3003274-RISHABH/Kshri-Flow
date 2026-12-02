@@ -2,24 +2,36 @@ import cron, { type ScheduledTask } from 'node-cron';
 import type { WorkflowGraph } from '../src/shared/types';
 import { workflowRunner } from './workflowRunner';
 
+export interface RegisteredCronJob {
+  key: string;
+  workflowId: string;
+  workflowName: string;
+  ownerId: string;
+  nodeId: string;
+  cronExpression: string;
+  timezone: string;
+  registeredAt: string;
+}
+
 /**
  * Real server-side `node-cron` scheduler manager.
- * Automatically arms and disarms cron tasks whenever workflows toggle Active/Inactive.
+ * Automatically restores all active workflows on server boot and syncs on edit/toggle.
  */
 class CronManager {
   private tasks = new Map<string, ScheduledTask>();
+  private metadata = new Map<string, RegisteredCronJob>();
 
-  syncWorkflow(workflow: WorkflowGraph): void {
-    // Disarm any existing jobs for this workflow first
+  syncWorkflow(workflow: WorkflowGraph): number {
     this.disarmWorkflow(workflow.id);
+    if (!workflow.active) return 0;
 
-    if (!workflow.active) return;
-
+    let registered = 0;
     const scheduleNodes = workflow.nodes.filter((n) => n.type === 'schedule_trigger');
     for (const node of scheduleNodes) {
       const expr = String(node.config.cronExpression || '').trim();
       if (!expr || !cron.validate(expr)) continue;
 
+      const timezone = String(node.config.timezone || workflow.settings?.timezone || 'UTC');
       const taskKey = `${workflow.id}:${node.id}`;
       const task = cron.schedule(
         expr,
@@ -36,16 +48,26 @@ class CronManager {
               },
             })
             .catch((err) => {
-              console.error(`[CronManager] Failed run for ${taskKey}:`, err);
+              console.error(`[Kshri Flow CronManager] Failed run for ${taskKey}:`, err);
             });
         },
-        {
-          timezone: String(node.config.timezone || workflow.settings?.timezone || 'UTC'),
-        }
+        { timezone }
       );
 
       this.tasks.set(taskKey, task);
+      this.metadata.set(taskKey, {
+        key: taskKey,
+        workflowId: workflow.id,
+        workflowName: workflow.name,
+        ownerId: workflow.ownerId,
+        nodeId: node.id,
+        cronExpression: expr,
+        timezone,
+        registeredAt: new Date().toISOString(),
+      });
+      registered++;
     }
+    return registered;
   }
 
   disarmWorkflow(workflowId: string): void {
@@ -53,8 +75,17 @@ class CronManager {
       if (key.startsWith(`${workflowId}:`)) {
         task.stop();
         this.tasks.delete(key);
+        this.metadata.delete(key);
       }
     }
+  }
+
+  listAll(): RegisteredCronJob[] {
+    return Array.from(this.metadata.values());
+  }
+
+  listJobsByOwner(ownerId: string): RegisteredCronJob[] {
+    return Array.from(this.metadata.values()).filter((j) => j.ownerId === ownerId);
   }
 
   getActiveJobCount(): number {

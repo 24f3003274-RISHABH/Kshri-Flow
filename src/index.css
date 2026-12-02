@@ -97,7 +97,7 @@
 }
 
 /* Animated execution data-flow stroke */
-@keyframes cipherFlowDash {
+@keyframes kshriFlowDash {
   from {
     stroke-dashoffset: 24;
   }
@@ -106,12 +106,12 @@
   }
 }
 
-.cipher-edge-flowing {
+.kshri-edge-flowing {
   stroke-dasharray: 6 6;
-  animation: cipherFlowDash 0.65s linear infinite;
+  animation: kshriFlowDash 0.65s linear infinite;
 }
 
-@keyframes cipherNodeRunningRing {
+@keyframes kshriNodeRunningRing {
   0%,
   100% {
     box-shadow: 0 0 0 1px rgba(0, 229, 255, 0.75), 0 0 22px rgba(0, 229, 255, 0.25);
@@ -121,8 +121,8 @@
   }
 }
 
-.cipher-node-running {
-  animation: cipherNodeRunningRing 1.4s ease-in-out infinite;
+.kshri-node-running {
+  animation: kshriNodeRunningRing 1.4s ease-in-out infinite;
 }
 
 /* Official Google Sign-In Material Button Styling */

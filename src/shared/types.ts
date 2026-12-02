@@ -72,6 +72,7 @@ export interface WorkflowSettings {
   timezone: string;
   executionTimeoutMs: number;
   saveExecutionData: boolean;
+  variables?: Record<string, string>;
 }
 
 export interface WorkflowGraph {
@@ -89,9 +90,15 @@ export interface WorkflowGraph {
   updatedAt?: string | number;
 }
 
+export interface PairedItemRef {
+  item: number;
+  input?: number;
+}
+
 export interface ExecutionItem {
   json: Record<string, unknown>;
   binary?: Record<string, { mimeType: string; data: string; fileName?: string }>;
+  pairedItem?: PairedItemRef | PairedItemRef[];
 }
 
 export type NodeRunStatus = 'idle' | 'running' | 'success' | 'error' | 'waiting_approval' | 'skipped';

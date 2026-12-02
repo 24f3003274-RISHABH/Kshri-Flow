@@ -8,6 +8,7 @@ import type {
   WorkflowGraph,
   WorkflowNode,
 } from '../src/shared/types';
+import type { NodeLineageRecord } from './expressionEngine';
 import { executeWorkflowNode } from './executors';
 import { store } from './storageAdapter';
 
@@ -24,9 +25,10 @@ function emitLiveEvent(event: LiveExecutionEvent): void {
 
 export class WorkflowRunner {
   /**
-   * Executes a full DAG workflow starting from a trigger node (or all root nodes),
-   * supporting linear chains, parallel fan-out, conditional branches (If/Switch/Loop),
-   * Merge convergence, retry policies, and real-time SSE/WS telemetry.
+   * Executes a full DAG workflow with n8n production parity:
+   * - Item-based InputItem[] -> OutputItem[] pipeline with `pairedItem` lineage tracking
+   * - Linear chains, parallel fan-out, conditional branches (If/Switch/Loop), Merge convergence
+   * - Retries, timeout guards, and real-time SSE/WebSocket telemetry
    */
   async execute(params: {
     workflow: WorkflowGraph;
@@ -73,12 +75,13 @@ export class WorkflowRunner {
       }
     }
 
-    // Identify start nodes
     let startNodes: WorkflowNode[] = [];
     if (params.triggerNodeId && nodeMap.has(params.triggerNodeId)) {
       startNodes = [nodeMap.get(params.triggerNodeId)!];
     } else {
-      const triggers = Array.from(nodeMap.values()).filter((n) => n.category === 'trigger' || n.type === 'mcp_server_trigger');
+      const triggers = Array.from(nodeMap.values()).filter(
+        (n) => n.category === 'trigger' || n.type === 'mcp_server_trigger'
+      );
       if (triggers.length > 0) {
         startNodes = [triggers[0]];
       } else {
@@ -105,12 +108,15 @@ export class WorkflowRunner {
     }
 
     const nodeOutputsByLabel: Record<string, ExecutionItem[]> = {};
+    const lineageById: Record<string, NodeLineageRecord> = {};
     const mergeBuffers = new Map<string, ExecutionItem[]>();
-    const initialItems: ExecutionItem[] = [{ json: params.triggerPayload || {} }];
+    const initialItems: ExecutionItem[] = [
+      { json: params.triggerPayload || {}, pairedItem: { item: 0, input: 0 } },
+    ];
 
-    // BFS/DAG queue supporting dynamic branching + fan-out
     interface QueueEntry {
       nodeId: string;
+      parentNodeId?: string;
       items: ExecutionItem[];
     }
     const queue: QueueEntry[] = startNodes.map((n) => ({ nodeId: n.id, items: initialItems }));
@@ -119,7 +125,6 @@ export class WorkflowRunner {
 
     try {
       while (queue.length > 0) {
-        // Check workflow timeout
         const timeoutMs = workflow.settings?.executionTimeoutMs || 60000;
         if (Date.now() - startMs > timeoutMs) {
           throw new Error(`Workflow execution exceeded timeout of ${timeoutMs}ms.`);
@@ -135,7 +140,6 @@ export class WorkflowRunner {
         }
         visitedCount.set(node.id, visits);
 
-        // If Merge node has multiple incoming edges, accumulate inputs
         let effectiveInput = current.items;
         if (node.type === 'merge_data') {
           const prev = mergeBuffers.get(node.id) || [];
@@ -169,6 +173,8 @@ export class WorkflowRunner {
                 workflow,
                 ownerId,
                 nodeOutputs: nodeOutputsByLabel,
+                lineageById,
+                parentNodeId: current.parentNodeId,
                 workspaceAccessToken: params.workspaceAccessToken,
               });
               lastErr = undefined;
@@ -185,7 +191,23 @@ export class WorkflowRunner {
             throw lastErr instanceof Error ? lastErr : new Error(String(lastErr));
           }
 
-          nodeOutputsByLabel[node.label] = outcome.items;
+          // Ensure every emitted item carries a deterministic pairedItem lineage ref
+          const normalizedItems: ExecutionItem[] = outcome.items.map((it, idx) => ({
+            ...it,
+            pairedItem: it.pairedItem ?? { item: Math.min(idx, Math.max(0, effectiveInput.length - 1)), input: 0 },
+          }));
+
+          nodeOutputsByLabel[node.label] = normalizedItems;
+          const prevParents = lineageById[node.id]?.parentNodeIds || [];
+          lineageById[node.id] = {
+            nodeId: node.id,
+            nodeLabel: node.label,
+            parentNodeIds: current.parentNodeId
+              ? Array.from(new Set([...prevParents, current.parentNodeId]))
+              : prevParents,
+            outputItems: normalizedItems,
+          };
+
           const nodeDuration = Date.now() - nodeStartMs;
 
           log = {
@@ -197,7 +219,7 @@ export class WorkflowRunner {
             finishedAt: new Date().toISOString(),
             durationMs: nodeDuration,
             inputItems: effectiveInput,
-            outputItems: outcome.items,
+            outputItems: normalizedItems,
             branchOutputs: outcome.branchOutputs,
             toolCalls: outcome.toolCalls,
           };
@@ -210,19 +232,18 @@ export class WorkflowRunner {
             workflowId: workflow.id,
             nodeId: node.id,
             status: 'success',
-            itemCount: outcome.items.length,
+            itemCount: normalizedItems.length,
             durationMs: nodeDuration,
             log,
             timestamp: log.finishedAt!,
           });
 
-          // Enqueue downstream edges matching branch handle
           const outgoingEdges = workflow.edges.filter(
             (e) => e.source === node.id && e.sourceHandle !== 'tool' && e.targetHandle !== 'tool'
           );
 
           for (const edge of outgoingEdges) {
-            let branchItems = outcome.items;
+            let branchItems = normalizedItems;
             if (outcome.branchOutputs) {
               const handleKey = edge.sourceHandle || 'main';
               branchItems = outcome.branchOutputs[handleKey] || [];
@@ -239,7 +260,7 @@ export class WorkflowRunner {
               timestamp: new Date().toISOString(),
             });
 
-            queue.push({ nodeId: edge.target, items: branchItems });
+            queue.push({ nodeId: edge.target, parentNodeId: node.id, items: branchItems });
           }
         } catch (nodeErr) {
           const errMessage = nodeErr instanceof Error ? nodeErr.message : String(nodeErr);
@@ -272,11 +293,22 @@ export class WorkflowRunner {
           });
 
           if (node.continueOnFail) {
-            const fallbackItems: ExecutionItem[] = [{ json: { error: errMessage, failedNode: node.label } }];
+            const fallbackItems: ExecutionItem[] = [
+              {
+                json: { error: errMessage, failedNode: node.label },
+                pairedItem: { item: 0, input: 0 },
+              },
+            ];
             nodeOutputsByLabel[node.label] = fallbackItems;
+            lineageById[node.id] = {
+              nodeId: node.id,
+              nodeLabel: node.label,
+              parentNodeIds: current.parentNodeId ? [current.parentNodeId] : [],
+              outputItems: fallbackItems,
+            };
             const outgoing = workflow.edges.filter((e) => e.source === node.id);
             for (const edge of outgoing) {
-              queue.push({ nodeId: edge.target, items: fallbackItems });
+              queue.push({ nodeId: edge.target, parentNodeId: node.id, items: fallbackItems });
             }
           } else {
             throw nodeErr;
@@ -323,7 +355,8 @@ export class WorkflowRunner {
   }
 
   /**
-   * Executes a single node in isolation ("Test Step" inside the 3-column Node Inspector).
+   * Executes a single node in isolation ("Test Step" inside the 3-column Node Inspector)
+   * with full lineage context from upstream executed nodes.
    */
   async testSingleNode(params: {
     workflow: WorkflowGraph;
@@ -331,6 +364,8 @@ export class WorkflowRunner {
     ownerId: string;
     inputItems: ExecutionItem[];
     nodeOutputs?: Record<string, ExecutionItem[]>;
+    lineageById?: Record<string, NodeLineageRecord>;
+    parentNodeId?: string;
     workspaceAccessToken?: string;
   }): Promise<NodeExecutionLog> {
     const node = params.workflow.nodes.find((n) => n.id === params.nodeId);
@@ -345,8 +380,16 @@ export class WorkflowRunner {
         workflow: params.workflow,
         ownerId: params.ownerId,
         nodeOutputs: params.nodeOutputs || {},
+        lineageById: params.lineageById,
+        parentNodeId: params.parentNodeId,
         workspaceAccessToken: params.workspaceAccessToken,
       });
+      const normalizedItems: ExecutionItem[] = outcome.items.map((it, idx) => ({
+        ...it,
+        pairedItem:
+          it.pairedItem ?? { item: Math.min(idx, Math.max(0, params.inputItems.length - 1)), input: 0 },
+      }));
+
       return {
         nodeId: node.id,
         nodeLabel: node.label,
@@ -356,7 +399,7 @@ export class WorkflowRunner {
         finishedAt: new Date().toISOString(),
         durationMs: Date.now() - startMs,
         inputItems: params.inputItems,
-        outputItems: outcome.items,
+        outputItems: normalizedItems,
         branchOutputs: outcome.branchOutputs,
         toolCalls: outcome.toolCalls,
       };

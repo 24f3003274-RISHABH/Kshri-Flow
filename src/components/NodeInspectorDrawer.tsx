@@ -7,7 +7,11 @@ import {
   AlertCircle,
   Check,
   CheckCircle2,
+  ChevronDown,
+  ChevronLeft,
+  ChevronRight,
   Copy,
+  GripVertical,
   Loader2,
   Maximize2,
   Minimize2,
@@ -29,16 +33,20 @@ import type {
 } from '../shared/types';
 import { CATEGORY_META, getNodeCatalogEntry } from '../shared/nodeCatalog';
 import { NodeIcon } from './NodeIcon';
+import { EXPRESSION_DRAG_MIME, ExpressionField } from './ExpressionField';
+import type { PreviewEvalContext } from '../lib/expressionPreview';
 
 interface NodeInspectorDrawerProps {
   workflow: WorkflowGraph;
   node: WorkflowNode;
   credentials: CredentialRecord[];
   upstreamItems: ExecutionItem[];
+  allNodeLogs: Record<string, NodeExecutionLog>;
   latestLog?: NodeExecutionLog;
   ownerId: string;
   hasWorkspaceToken: boolean;
   onUpdateNode: (updated: WorkflowNode) => void;
+  onUpdateVariables?: (variables: Record<string, string>) => void;
   onTestStep: (node: WorkflowNode, inputItems: ExecutionItem[]) => Promise<void>;
   isTestingStep: boolean;
   onClose: () => void;
@@ -48,10 +56,10 @@ interface NodeInspectorDrawerProps {
   isListeningWebhook: boolean;
 }
 
-function extractFlatPaths(obj: Record<string, unknown>, prefix = '$json'): Array<{ path: string; preview: string }> {
+function extractFlatPaths(obj: Record<string, unknown>, prefix = '$json', maxCount = 24): Array<{ path: string; preview: string }> {
   const results: Array<{ path: string; preview: string }> = [];
   const walk = (curr: unknown, path: string, depth: number) => {
-    if (depth > 3 || results.length >= 24) return;
+    if (depth > 3 || results.length >= maxCount) return;
     if (curr && typeof curr === 'object' && !Array.isArray(curr)) {
       for (const [k, v] of Object.entries(curr as Record<string, unknown>)) {
         const nextPath = /^[a-zA-Z_$][a-zA-Z0-9_$]*$/.test(k) ? `${path}.${k}` : `${path}["${k}"]`;
@@ -68,15 +76,25 @@ function extractFlatPaths(obj: Record<string, unknown>, prefix = '$json'): Array
   return results;
 }
 
+function formatPairedItemLabel(paired: ExecutionItem['pairedItem']): string | null {
+  if (!paired) return null;
+  if (Array.isArray(paired)) {
+    return paired.map((p) => `#${p.item}`).join(', ');
+  }
+  return `#${paired.item}`;
+}
+
 export function NodeInspectorDrawer({
   workflow,
   node,
   credentials,
   upstreamItems,
+  allNodeLogs,
   latestLog,
   ownerId,
   hasWorkspaceToken,
   onUpdateNode,
+  onUpdateVariables,
   onTestStep,
   isTestingStep,
   onClose,
@@ -91,6 +109,11 @@ export function NodeInspectorDrawer({
   const [mcpError, setMcpError] = useState<string | null>(null);
   const [copiedWebhook, setCopiedWebhook] = useState(false);
   const [sendingTestHook, setSendingTestHook] = useState(false);
+  const [previewItemIdx, setPreviewItemIdx] = useState(0);
+  const [ancestorsOpen, setAncestorsOpen] = useState(false);
+  const [varsOpen, setVarsOpen] = useState(false);
+  const [newVarKey, setNewVarKey] = useState('');
+  const [newVarVal, setNewVarVal] = useState('');
 
   const catalog = getNodeCatalogEntry(node.type);
   const catMeta = CATEGORY_META[node.category];
@@ -98,7 +121,21 @@ export function NodeInspectorDrawer({
 
   useEffect(() => {
     setMcpError(null);
+    setPreviewItemIdx(0);
   }, [node.id]);
+
+  const safeItemIdx = Math.max(0, Math.min(previewItemIdx, Math.max(0, upstreamItems.length - 1)));
+
+  const previewCtx: PreviewEvalContext = useMemo(
+    () => ({
+      upstreamItems,
+      allNodeLogs,
+      workflow,
+      currentNodeId: node.id,
+      itemIndex: safeItemIdx,
+    }),
+    [upstreamItems, allNodeLogs, workflow, node.id, safeItemIdx]
+  );
 
   const setConfigField = (key: string, value: unknown) => {
     onUpdateNode({
@@ -108,16 +145,40 @@ export function NodeInspectorDrawer({
   };
 
   const flatPaths = useMemo(() => {
-    const first = upstreamItems[0]?.json;
-    if (!first || Object.keys(first).length === 0) return [];
-    return extractFlatPaths(first);
-  }, [upstreamItems]);
+    const activeJson = upstreamItems[safeItemIdx]?.json;
+    if (!activeJson || Object.keys(activeJson).length === 0) return [];
+    return extractFlatPaths(activeJson, '$json', 24);
+  }, [upstreamItems, safeItemIdx]);
+
+  const ancestorNodePaths = useMemo(() => {
+    const groups: Array<{ nodeLabel: string; paths: Array<{ path: string; preview: string }> }> = [];
+    for (const log of Object.values(allNodeLogs)) {
+      if (log.nodeId === node.id || log.outputItems.length === 0) continue;
+      const sampleJson = log.outputItems[0]?.json;
+      if (!sampleJson || Object.keys(sampleJson).length === 0) continue;
+      const escaped = log.nodeLabel.replace(/"/g, '\\"');
+      const paths = extractFlatPaths(sampleJson, `$("${escaped}").item.json`, 10);
+      if (paths.length > 0) {
+        groups.push({ nodeLabel: log.nodeLabel, paths });
+      }
+    }
+    return groups;
+  }, [allNodeLogs, node.id]);
+
+  const workflowVars = workflow.settings?.variables || {};
 
   const copyExpression = (expr: string) => {
     const wrapped = `{{ ${expr} }}`;
     navigator.clipboard?.writeText(wrapped).catch(() => {});
     setCopiedExpr(expr);
     setTimeout(() => setCopiedExpr(null), 1400);
+  };
+
+  const handleExprDragStart = (e: React.DragEvent, expr: string) => {
+    const token = `{{ ${expr} }}`;
+    e.dataTransfer.setData(EXPRESSION_DRAG_MIME, token);
+    e.dataTransfer.setData('text/plain', token);
+    e.dataTransfer.effectAllowed = 'copy';
   };
 
   const handleDiscoverMcpTools = async () => {
@@ -166,7 +227,7 @@ export function NodeInspectorDrawer({
                 email: 'ops@hyperion-labs.io',
                 company: 'Hyperion Labs',
                 priority: 'high',
-                source: 'cipher-flow-webhook-test',
+                source: 'kshri-flow-webhook-test',
               }),
       });
     } finally {
@@ -250,27 +311,65 @@ export function NodeInspectorDrawer({
         {/* COLUMN 1: INPUT JSON & EXPRESSION MAPPER */}
         {expanded && (
           <div className="border-r border-[#1E2738] flex flex-col min-h-0 bg-[#0D121D]">
-            <div className="px-3.5 py-2.5 border-b border-[#1E2738] flex items-center justify-between">
+            <div className="px-3.5 py-2.5 border-b border-[#1E2738] flex items-center justify-between gap-2">
               <span className="text-xs font-semibold text-slate-300">Input Data</span>
-              <span className="text-[11px] font-mono tabular-nums text-slate-500">
-                {upstreamItems.length} {upstreamItems.length === 1 ? 'item' : 'items'}
-              </span>
+              <div className="flex items-center gap-1.5">
+                {upstreamItems.length > 1 && (
+                  <div className="flex items-center gap-0.5 text-[11px] font-mono text-slate-300">
+                    <button
+                      onClick={() => setPreviewItemIdx((i) => Math.max(0, i - 1))}
+                      disabled={safeItemIdx === 0}
+                      className="p-0.5 hover:text-[#00E5FF] disabled:opacity-30"
+                      title="Previous item"
+                    >
+                      <ChevronLeft className="w-3 h-3" />
+                    </button>
+                    <span>
+                      {safeItemIdx + 1}/{upstreamItems.length}
+                    </span>
+                    <button
+                      onClick={() => setPreviewItemIdx((i) => Math.min(upstreamItems.length - 1, i + 1))}
+                      disabled={safeItemIdx >= upstreamItems.length - 1}
+                      className="p-0.5 hover:text-[#00E5FF] disabled:opacity-30"
+                      title="Next item"
+                    >
+                      <ChevronRight className="w-3 h-3" />
+                    </button>
+                  </div>
+                )}
+                <span className="text-[11px] font-mono tabular-nums text-slate-500">
+                  {upstreamItems.length} {upstreamItems.length === 1 ? 'item' : 'items'}
+                </span>
+              </div>
             </div>
 
             <div className="flex-1 overflow-y-auto p-3 space-y-3">
+              {upstreamItems[safeItemIdx]?.pairedItem && (
+                <div className="px-2 py-1 rounded bg-[#131926] border border-[#1E2738] text-[10px] font-mono text-slate-400 flex items-center justify-between">
+                  <span>pairedItem lineage</span>
+                  <span className="text-emerald-400">
+                    {formatPairedItemLabel(upstreamItems[safeItemIdx]?.pairedItem)}
+                  </span>
+                </div>
+              )}
+
               {flatPaths.length > 0 && (
                 <div>
                   <div className="text-[11px] font-medium text-slate-400 mb-1.5">
-                    Click to copy expression
+                    Drag key into any field (or click to copy)
                   </div>
                   <div className="space-y-1">
                     {flatPaths.map((fp) => (
-                      <button
+                      <div
                         key={fp.path}
+                        draggable
+                        onDragStart={(e) => handleExprDragStart(e, fp.path)}
                         onClick={() => copyExpression(fp.path)}
-                        className="w-full text-left px-2 py-1.5 rounded bg-[#131926] hover:bg-[#1A2336] border border-[#1E2738] flex items-center justify-between gap-2 transition-colors"
+                        title="Drag into any parameter input or click to copy"
+                        className="w-full text-left px-2 py-1.5 rounded bg-[#131926] hover:bg-[#1A2336] border border-[#1E2738] hover:border-[#00E5FF]/50 flex items-center justify-between gap-1.5 transition-colors cursor-grab active:cursor-grabbing select-none"
                       >
-                        <div className="min-w-0">
+                        <GripVertical className="w-3 h-3 text-slate-500 shrink-0" />
+                        <div className="min-w-0 flex-1">
                           <div className="text-[11px] font-mono text-[#00E5FF] truncate">{fp.path}</div>
                           <div className="text-[10px] font-mono text-slate-500 truncate">{fp.preview}</div>
                         </div>
@@ -279,11 +378,75 @@ export function NodeInspectorDrawer({
                         ) : (
                           <Copy className="w-3 h-3 text-slate-500 shrink-0" />
                         )}
-                      </button>
+                      </div>
                     ))}
                   </div>
                 </div>
               )}
+
+              {/* Ancestor Nodes (pairedItem lineage resolution) */}
+              {ancestorNodePaths.length > 0 && (
+                <div className="border-t border-[#1E2738] pt-2.5">
+                  <button
+                    onClick={() => setAncestorsOpen((o) => !o)}
+                    className="w-full flex items-center justify-between text-[11px] font-medium text-slate-300 hover:text-white mb-1.5"
+                  >
+                    <span>Ancestor Nodes ($('Node').item)</span>
+                    {ancestorsOpen ? (
+                      <ChevronDown className="w-3.5 h-3.5 text-slate-400" />
+                    ) : (
+                      <ChevronRight className="w-3.5 h-3.5 text-slate-400" />
+                    )}
+                  </button>
+                  {ancestorsOpen && (
+                    <div className="space-y-2.5">
+                      {ancestorNodePaths.map((group) => (
+                        <div key={group.nodeLabel} className="space-y-1">
+                          <div className="text-[10px] font-semibold text-slate-400 truncate">
+                            {group.nodeLabel}
+                          </div>
+                          {group.paths.map((fp) => (
+                            <div
+                              key={fp.path}
+                              draggable
+                              onDragStart={(e) => handleExprDragStart(e, fp.path)}
+                              onClick={() => copyExpression(fp.path)}
+                              className="w-full text-left px-2 py-1 rounded bg-[#131926] hover:bg-[#1A2336] border border-[#1E2738] hover:border-emerald-400/50 flex items-center gap-1.5 cursor-grab active:cursor-grabbing select-none"
+                            >
+                              <GripVertical className="w-3 h-3 text-slate-500 shrink-0" />
+                              <div className="min-w-0 flex-1">
+                                <div className="text-[10.5px] font-mono text-emerald-300 truncate">{fp.path}</div>
+                                <div className="text-[10px] font-mono text-slate-500 truncate">{fp.preview}</div>
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* Built-in n8n Helpers & $vars */}
+              <div className="border-t border-[#1E2738] pt-2.5">
+                <div className="text-[11px] font-medium text-slate-400 mb-1.5">Built-in Expressions</div>
+                <div className="flex flex-wrap gap-1">
+                  {['$now', '$today', '$itemIndex', '$input.all().length', ...Object.keys(workflowVars).map((k) => `$vars.${k}`)].map(
+                    (helper) => (
+                      <div
+                        key={helper}
+                        draggable
+                        onDragStart={(e) => handleExprDragStart(e, helper)}
+                        onClick={() => copyExpression(helper)}
+                        className="px-2 py-0.5 rounded bg-[#131926] border border-[#232D42] hover:border-[#00E5FF]/60 text-[10.5px] font-mono text-slate-300 hover:text-[#00E5FF] cursor-grab active:cursor-grabbing select-none"
+                        title="Drag into any field or click to copy"
+                      >
+                        {helper}
+                      </div>
+                    )
+                  )}
+                </div>
+              </div>
 
               <div>
                 <div className="text-[11px] font-medium text-slate-400 mb-1.5">Raw Input JSON</div>
@@ -447,7 +610,7 @@ export function NodeInspectorDrawer({
                 <div className="space-y-1">
                   <label className="text-xs font-medium text-slate-300">Signature Header Name</label>
                   <input
-                    value={String(cfg.hmacHeader || 'x-cipher-signature')}
+                    value={String(cfg.hmacHeader || 'x-kshri-signature')}
                     onChange={(e) => setConfigField('hmacHeader', e.target.value)}
                     className="w-full h-9 px-2.5 rounded-md bg-[#0B0F17] border border-[#232D42] text-xs font-mono text-[#E6EDF7]"
                   />
@@ -587,16 +750,16 @@ export function NodeInspectorDrawer({
               </div>
               {((cfg.conditions as Array<{ left: string; operator: string; right: string }>) || []).map((cond, idx) => (
                 <div key={idx} className="p-2.5 rounded-md bg-[#131926] border border-[#232D42] space-y-2">
-                  <div className="grid grid-cols-3 gap-2">
-                    <input
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 items-start">
+                    <ExpressionField
                       value={cond.left}
-                      onChange={(e) => {
+                      onChange={(val) => {
                         const next = [...((cfg.conditions as Array<{ left: string; operator: string; right: string }>) || [])];
-                        next[idx] = { ...cond, left: e.target.value };
+                        next[idx] = { ...cond, left: val };
                         setConfigField('conditions', next);
                       }}
+                      previewCtx={previewCtx}
                       placeholder="{{ $json.field }}"
-                      className="h-8 px-2 rounded bg-[#0B0F17] border border-[#232D42] text-xs font-mono text-[#00E5FF]"
                     />
                     <select
                       value={cond.operator}
@@ -605,7 +768,7 @@ export function NodeInspectorDrawer({
                         next[idx] = { ...cond, operator: e.target.value };
                         setConfigField('conditions', next);
                       }}
-                      className="h-8 px-2 rounded bg-[#0B0F17] border border-[#232D42] text-xs text-[#E6EDF7]"
+                      className="h-9 px-2 rounded bg-[#0B0F17] border border-[#232D42] text-xs text-[#E6EDF7]"
                     >
                       <option value="equals">Equals</option>
                       <option value="not_equals">Not Equals</option>
@@ -615,15 +778,15 @@ export function NodeInspectorDrawer({
                       <option value="is_not_empty">Is Not Empty</option>
                       <option value="is_empty">Is Empty</option>
                     </select>
-                    <input
+                    <ExpressionField
                       value={cond.right}
-                      onChange={(e) => {
+                      onChange={(val) => {
                         const next = [...((cfg.conditions as Array<{ left: string; operator: string; right: string }>) || [])];
-                        next[idx] = { ...cond, right: e.target.value };
+                        next[idx] = { ...cond, right: val };
                         setConfigField('conditions', next);
                       }}
+                      previewCtx={previewCtx}
                       placeholder="Expected value"
-                      className="h-8 px-2 rounded bg-[#0B0F17] border border-[#232D42] text-xs font-mono text-[#E6EDF7]"
                     />
                   </div>
                 </div>
@@ -644,28 +807,29 @@ export function NodeInspectorDrawer({
             <div className="space-y-3">
               <div className="space-y-1">
                 <label className="text-xs font-medium text-slate-300">Value Expression</label>
-                <input
+                <ExpressionField
                   value={String(cfg.valueExpression || '')}
-                  onChange={(e) => setConfigField('valueExpression', e.target.value)}
-                  className="w-full h-9 px-2.5 rounded-md bg-[#0B0F17] border border-[#232D42] text-xs font-mono text-[#00E5FF]"
+                  onChange={(val) => setConfigField('valueExpression', val)}
+                  previewCtx={previewCtx}
+                  placeholder="{{ $json.category }}"
                 />
               </div>
               {((cfg.cases as Array<{ handle: string; match: string; label: string }>) || []).map((c, idx) => (
-                <div key={c.handle} className="grid grid-cols-2 gap-2">
+                <div key={c.handle} className="grid grid-cols-2 gap-2 items-start">
                   <input
                     value={c.handle}
                     readOnly
-                    className="h-8 px-2 rounded bg-[#0E131E] border border-[#1E2738] text-xs font-mono text-slate-400"
+                    className="h-9 px-2 rounded bg-[#0E131E] border border-[#1E2738] text-xs font-mono text-slate-400"
                   />
-                  <input
+                  <ExpressionField
                     value={c.match}
-                    onChange={(e) => {
+                    onChange={(val) => {
                       const next = [...((cfg.cases as Array<{ handle: string; match: string; label: string }>) || [])];
-                      next[idx] = { ...c, match: e.target.value };
+                      next[idx] = { ...c, match: val };
                       setConfigField('cases', next);
                     }}
+                    previewCtx={previewCtx}
                     placeholder="Match string"
-                    className="h-8 px-2 rounded bg-[#0B0F17] border border-[#232D42] text-xs font-mono text-[#E6EDF7]"
                   />
                 </div>
               ))}
@@ -673,12 +837,12 @@ export function NodeInspectorDrawer({
           )}
 
           {node.type === 'filter_items' && (
-            <div className="grid grid-cols-3 gap-2">
-              <input
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 items-start">
+              <ExpressionField
                 value={String(cfg.field || '')}
-                onChange={(e) => setConfigField('field', e.target.value)}
+                onChange={(val) => setConfigField('field', val)}
+                previewCtx={previewCtx}
                 placeholder="{{ $json.email }}"
-                className="h-9 px-2.5 rounded-md bg-[#0B0F17] border border-[#232D42] text-xs font-mono text-[#00E5FF]"
               />
               <select
                 value={String(cfg.operator || 'contains')}
@@ -691,11 +855,11 @@ export function NodeInspectorDrawer({
                 <option value="greater_than">Greater Than</option>
                 <option value="is_not_empty">Is Not Empty</option>
               </select>
-              <input
+              <ExpressionField
                 value={String(cfg.value || '')}
-                onChange={(e) => setConfigField('value', e.target.value)}
+                onChange={(val) => setConfigField('value', val)}
+                previewCtx={previewCtx}
                 placeholder="Match value"
-                className="h-9 px-2.5 rounded-md bg-[#0B0F17] border border-[#232D42] text-xs font-mono text-[#E6EDF7]"
               />
             </div>
           )}
@@ -712,7 +876,7 @@ export function NodeInspectorDrawer({
                 <span>Keep only explicitly set fields</span>
               </label>
               {((cfg.fields as Array<{ key: string; value: string }>) || []).map((f, idx) => (
-                <div key={idx} className="flex items-center gap-2">
+                <div key={idx} className="flex items-start gap-2">
                   <input
                     value={f.key}
                     onChange={(e) => {
@@ -721,24 +885,26 @@ export function NodeInspectorDrawer({
                       setConfigField('fields', next);
                     }}
                     placeholder="fieldName"
-                    className="w-1/3 h-8 px-2 rounded bg-[#0B0F17] border border-[#232D42] text-xs font-mono text-[#E6EDF7]"
+                    className="w-1/3 h-9 px-2 rounded bg-[#0B0F17] border border-[#232D42] text-xs font-mono text-[#E6EDF7]"
                   />
-                  <input
-                    value={f.value}
-                    onChange={(e) => {
-                      const next = [...((cfg.fields as Array<{ key: string; value: string }>) || [])];
-                      next[idx] = { ...f, value: e.target.value };
-                      setConfigField('fields', next);
-                    }}
-                    placeholder="{{ $json.value }}"
-                    className="flex-1 h-8 px-2 rounded bg-[#0B0F17] border border-[#232D42] text-xs font-mono text-[#00E5FF]"
-                  />
+                  <div className="flex-1 min-w-0">
+                    <ExpressionField
+                      value={f.value}
+                      onChange={(val) => {
+                        const next = [...((cfg.fields as Array<{ key: string; value: string }>) || [])];
+                        next[idx] = { ...f, value: val };
+                        setConfigField('fields', next);
+                      }}
+                      previewCtx={previewCtx}
+                      placeholder="{{ $json.value }}"
+                    />
+                  </div>
                   <button
                     onClick={() => {
                       const next = ((cfg.fields as Array<{ key: string; value: string }>) || []).filter((_, i) => i !== idx);
                       setConfigField('fields', next);
                     }}
-                    className="p-1 text-slate-500 hover:text-red-400"
+                    className="p-2 text-slate-500 hover:text-red-400"
                   >
                     <Trash2 className="w-3.5 h-3.5" />
                   </button>
@@ -833,8 +999,8 @@ export function NodeInspectorDrawer({
           {node.type === 'code_js' && (
             <div className="space-y-1.5">
               <div className="flex items-center justify-between">
-                <label className="text-xs font-medium text-slate-300">Sandboxed JavaScript Transform</label>
-                <span className="text-[11px] font-mono text-slate-500">items, $input, $node, $now</span>
+                <label className="text-xs font-medium text-slate-300">Sandboxed JavaScript Transform (1000ms VM)</label>
+                <span className="text-[11px] font-mono text-slate-500">items, $input, $node, $(), $now, $today, $env, $vars</span>
               </div>
               <div className="border border-[#232D42] rounded-md overflow-hidden">
                 <CodeMirror
@@ -850,11 +1016,11 @@ export function NodeInspectorDrawer({
 
           {node.type === 'http_request' && (
             <div className="space-y-3">
-              <div className="flex gap-2">
+              <div className="flex items-start gap-2">
                 <select
                   value={String(cfg.method || 'GET')}
                   onChange={(e) => setConfigField('method', e.target.value)}
-                  className="w-28 h-9 px-2 rounded-md bg-[#0B0F17] border border-[#232D42] text-xs font-mono text-[#00E5FF]"
+                  className="w-28 h-9 px-2 rounded-md bg-[#0B0F17] border border-[#232D42] text-xs font-mono text-[#00E5FF] shrink-0"
                 >
                   <option value="GET">GET</option>
                   <option value="POST">POST</option>
@@ -862,12 +1028,14 @@ export function NodeInspectorDrawer({
                   <option value="PATCH">PATCH</option>
                   <option value="DELETE">DELETE</option>
                 </select>
-                <input
-                  value={String(cfg.url || '')}
-                  onChange={(e) => setConfigField('url', e.target.value)}
-                  placeholder="https://api.example.com/v1/resource"
-                  className="flex-1 h-9 px-2.5 rounded-md bg-[#0B0F17] border border-[#232D42] text-xs font-mono text-[#E6EDF7]"
-                />
+                <div className="flex-1 min-w-0">
+                  <ExpressionField
+                    value={String(cfg.url || '')}
+                    onChange={(val) => setConfigField('url', val)}
+                    previewCtx={previewCtx}
+                    placeholder="https://api.example.com/v1/resource/{{ $json.id }}"
+                  />
+                </div>
               </div>
               <div className="space-y-1">
                 <label className="text-xs font-medium text-slate-300">Headers (JSON)</label>
@@ -912,13 +1080,15 @@ export function NodeInspectorDrawer({
                 </select>
               </div>
               {String(cfg.operation || 'search') === 'search' ? (
-                <div className="grid grid-cols-3 gap-2">
-                  <input
-                    value={String(cfg.query || 'is:unread')}
-                    onChange={(e) => setConfigField('query', e.target.value)}
-                    placeholder="Gmail query (e.g. is:unread)"
-                    className="col-span-2 h-9 px-2.5 rounded-md bg-[#0B0F17] border border-[#232D42] text-xs font-mono text-[#E6EDF7]"
-                  />
+                <div className="grid grid-cols-3 gap-2 items-start">
+                  <div className="col-span-2">
+                    <ExpressionField
+                      value={String(cfg.query || 'is:unread')}
+                      onChange={(val) => setConfigField('query', val)}
+                      previewCtx={previewCtx}
+                      placeholder="Gmail query (e.g. is:unread)"
+                    />
+                  </div>
                   <input
                     type="number"
                     value={Number(cfg.maxResults || 5)}
@@ -928,24 +1098,25 @@ export function NodeInspectorDrawer({
                 </div>
               ) : (
                 <div className="space-y-2.5">
-                  <input
+                  <ExpressionField
                     value={String(cfg.to || '')}
-                    onChange={(e) => setConfigField('to', e.target.value)}
+                    onChange={(val) => setConfigField('to', val)}
+                    previewCtx={previewCtx}
                     placeholder="Recipient ({{ $json.email }})"
-                    className="w-full h-9 px-2.5 rounded-md bg-[#0B0F17] border border-[#232D42] text-xs font-mono text-[#00E5FF]"
                   />
-                  <input
+                  <ExpressionField
                     value={String(cfg.subject || '')}
-                    onChange={(e) => setConfigField('subject', e.target.value)}
+                    onChange={(val) => setConfigField('subject', val)}
+                    previewCtx={previewCtx}
                     placeholder="Subject"
-                    className="w-full h-9 px-2.5 rounded-md bg-[#0B0F17] border border-[#232D42] text-xs text-[#E6EDF7]"
                   />
-                  <textarea
+                  <ExpressionField
+                    multiline
                     rows={4}
                     value={String(cfg.body || '')}
-                    onChange={(e) => setConfigField('body', e.target.value)}
+                    onChange={(val) => setConfigField('body', val)}
+                    previewCtx={previewCtx}
                     placeholder="Email body text..."
-                    className="w-full p-2.5 rounded-md bg-[#0B0F17] border border-[#232D42] text-xs text-[#E6EDF7]"
                   />
                 </div>
               )}
@@ -965,17 +1136,17 @@ export function NodeInspectorDrawer({
                   <option value="append">Append Rows (Requires Confirmation)</option>
                 </select>
               </div>
-              <input
+              <ExpressionField
                 value={String(cfg.spreadsheetId || '')}
-                onChange={(e) => setConfigField('spreadsheetId', e.target.value)}
+                onChange={(val) => setConfigField('spreadsheetId', val)}
+                previewCtx={previewCtx}
                 placeholder="Spreadsheet ID (from docs.google.com/spreadsheets/d/<ID>)"
-                className="w-full h-9 px-2.5 rounded-md bg-[#0B0F17] border border-[#232D42] text-xs font-mono text-[#E6EDF7]"
               />
-              <input
+              <ExpressionField
                 value={String(cfg.range || 'A1:F20')}
-                onChange={(e) => setConfigField('range', e.target.value)}
+                onChange={(val) => setConfigField('range', val)}
+                previewCtx={previewCtx}
                 placeholder="Cell range (e.g. A1:F20)"
-                className="w-full h-9 px-2.5 rounded-md bg-[#0B0F17] border border-[#232D42] text-xs font-mono text-[#E6EDF7]"
               />
               {String(cfg.operation) === 'append' && (
                 <div className="space-y-1">
@@ -1005,24 +1176,25 @@ export function NodeInspectorDrawer({
                 <option value="create">Create Text File (Requires Confirmation)</option>
               </select>
               {String(cfg.operation || 'list') === 'list' ? (
-                <input
+                <ExpressionField
                   value={String(cfg.query || 'trashed = false')}
-                  onChange={(e) => setConfigField('query', e.target.value)}
-                  className="w-full h-9 px-2.5 rounded-md bg-[#0B0F17] border border-[#232D42] text-xs font-mono text-[#E6EDF7]"
+                  onChange={(val) => setConfigField('query', val)}
+                  previewCtx={previewCtx}
                 />
               ) : (
                 <div className="space-y-2">
-                  <input
+                  <ExpressionField
                     value={String(cfg.fileName || '')}
-                    onChange={(e) => setConfigField('fileName', e.target.value)}
+                    onChange={(val) => setConfigField('fileName', val)}
+                    previewCtx={previewCtx}
                     placeholder="File name"
-                    className="w-full h-9 px-2.5 rounded-md bg-[#0B0F17] border border-[#232D42] text-xs font-mono text-[#E6EDF7]"
                   />
-                  <textarea
+                  <ExpressionField
+                    multiline
                     rows={4}
                     value={String(cfg.fileContent || '')}
-                    onChange={(e) => setConfigField('fileContent', e.target.value)}
-                    className="w-full p-2.5 rounded-md bg-[#0B0F17] border border-[#232D42] text-xs font-mono text-[#E6EDF7]"
+                    onChange={(val) => setConfigField('fileContent', val)}
+                    previewCtx={previewCtx}
                   />
                 </div>
               )}
@@ -1041,17 +1213,17 @@ export function NodeInspectorDrawer({
               </select>
               {String(cfg.operation) === 'create' && (
                 <div className="space-y-2">
-                  <input
+                  <ExpressionField
                     value={String(cfg.summary || '')}
-                    onChange={(e) => setConfigField('summary', e.target.value)}
+                    onChange={(val) => setConfigField('summary', val)}
+                    previewCtx={previewCtx}
                     placeholder="Event title"
-                    className="w-full h-9 px-2.5 rounded-md bg-[#0B0F17] border border-[#232D42] text-xs text-[#E6EDF7]"
                   />
-                  <input
+                  <ExpressionField
                     value={String(cfg.startIso || '{{ $now }}')}
-                    onChange={(e) => setConfigField('startIso', e.target.value)}
+                    onChange={(val) => setConfigField('startIso', val)}
+                    previewCtx={previewCtx}
                     placeholder="Start ISO timestamp"
-                    className="w-full h-9 px-2.5 rounded-md bg-[#0B0F17] border border-[#232D42] text-xs font-mono text-[#00E5FF]"
                   />
                   <input
                     type="number"
@@ -1077,25 +1249,26 @@ export function NodeInspectorDrawer({
                 <option value="telegram">Telegram Bot API</option>
               </select>
               {String(cfg.provider) === 'telegram' ? (
-                <input
+                <ExpressionField
                   value={String(cfg.telegramChatId || '')}
-                  onChange={(e) => setConfigField('telegramChatId', e.target.value)}
+                  onChange={(val) => setConfigField('telegramChatId', val)}
+                  previewCtx={previewCtx}
                   placeholder="Telegram Chat ID"
-                  className="w-full h-9 px-2.5 rounded-md bg-[#0B0F17] border border-[#232D42] text-xs font-mono text-[#E6EDF7]"
                 />
               ) : (
-                <input
+                <ExpressionField
                   value={String(cfg.webhookUrl || '')}
-                  onChange={(e) => setConfigField('webhookUrl', e.target.value)}
+                  onChange={(val) => setConfigField('webhookUrl', val)}
+                  previewCtx={previewCtx}
                   placeholder="Webhook URL (or select Credential Vault secret above)"
-                  className="w-full h-9 px-2.5 rounded-md bg-[#0B0F17] border border-[#232D42] text-xs font-mono text-[#E6EDF7]"
                 />
               )}
-              <textarea
+              <ExpressionField
+                multiline
                 rows={3}
                 value={String(cfg.message || '')}
-                onChange={(e) => setConfigField('message', e.target.value)}
-                className="w-full p-2.5 rounded-md bg-[#0B0F17] border border-[#232D42] text-xs font-mono text-[#00E5FF]"
+                onChange={(val) => setConfigField('message', val)}
+                previewCtx={previewCtx}
               />
             </div>
           )}
@@ -1116,41 +1289,42 @@ export function NodeInspectorDrawer({
                   className="h-9 px-2.5 rounded-md bg-[#0B0F17] border border-[#232D42] text-xs font-mono text-[#E6EDF7]"
                 />
               </div>
-              <input
+              <ExpressionField
                 value={String(cfg.to || '')}
-                onChange={(e) => setConfigField('to', e.target.value)}
+                onChange={(val) => setConfigField('to', val)}
+                previewCtx={previewCtx}
                 placeholder="To email"
-                className="w-full h-9 px-2.5 rounded-md bg-[#0B0F17] border border-[#232D42] text-xs font-mono text-[#00E5FF]"
               />
-              <input
+              <ExpressionField
                 value={String(cfg.subject || '')}
-                onChange={(e) => setConfigField('subject', e.target.value)}
+                onChange={(val) => setConfigField('subject', val)}
+                previewCtx={previewCtx}
                 placeholder="Subject"
-                className="w-full h-9 px-2.5 rounded-md bg-[#0B0F17] border border-[#232D42] text-xs text-[#E6EDF7]"
               />
-              <textarea
+              <ExpressionField
+                multiline
                 rows={3}
                 value={String(cfg.text || '')}
-                onChange={(e) => setConfigField('text', e.target.value)}
-                className="w-full p-2.5 rounded-md bg-[#0B0F17] border border-[#232D42] text-xs text-[#E6EDF7]"
+                onChange={(val) => setConfigField('text', val)}
+                previewCtx={previewCtx}
               />
             </div>
           )}
 
           {node.type === 'database_query' && (
             <div className="space-y-2.5">
-              <input
+              <ExpressionField
                 value={String(cfg.endpointUrl || '')}
-                onChange={(e) => setConfigField('endpointUrl', e.target.value)}
+                onChange={(val) => setConfigField('endpointUrl', val)}
+                previewCtx={previewCtx}
                 placeholder="https://your-project.supabase.co"
-                className="w-full h-9 px-2.5 rounded-md bg-[#0B0F17] border border-[#232D42] text-xs font-mono text-[#E6EDF7]"
               />
-              <div className="grid grid-cols-2 gap-2">
-                <input
+              <div className="grid grid-cols-2 gap-2 items-start">
+                <ExpressionField
                   value={String(cfg.table || '')}
-                  onChange={(e) => setConfigField('table', e.target.value)}
+                  onChange={(val) => setConfigField('table', val)}
+                  previewCtx={previewCtx}
                   placeholder="Table name"
-                  className="h-9 px-2.5 rounded-md bg-[#0B0F17] border border-[#232D42] text-xs font-mono text-[#E6EDF7]"
                 />
                 <select
                   value={String(cfg.operation || 'select')}
@@ -1163,11 +1337,11 @@ export function NodeInspectorDrawer({
                   <option value="delete">DELETE</option>
                 </select>
               </div>
-              <input
+              <ExpressionField
                 value={String(cfg.filterQuery || '')}
-                onChange={(e) => setConfigField('filterQuery', e.target.value)}
+                onChange={(val) => setConfigField('filterQuery', val)}
+                previewCtx={previewCtx}
                 placeholder="PostgREST filter query (e.g. select=*&limit=10)"
-                className="w-full h-9 px-2.5 rounded-md bg-[#0B0F17] border border-[#232D42] text-xs font-mono text-[#00E5FF]"
               />
             </div>
           )}
@@ -1232,21 +1406,23 @@ export function NodeInspectorDrawer({
 
               <div className="space-y-1">
                 <label className="text-xs font-medium text-slate-300">System Prompt</label>
-                <textarea
+                <ExpressionField
+                  multiline
                   rows={3}
                   value={String(cfg.systemPrompt || '')}
-                  onChange={(e) => setConfigField('systemPrompt', e.target.value)}
-                  className="w-full p-2.5 rounded-md bg-[#0B0F17] border border-[#232D42] text-xs text-[#E6EDF7] leading-relaxed"
+                  onChange={(val) => setConfigField('systemPrompt', val)}
+                  previewCtx={previewCtx}
                 />
               </div>
 
               <div className="space-y-1">
                 <label className="text-xs font-medium text-slate-300">User Prompt Expression</label>
-                <textarea
+                <ExpressionField
+                  multiline
                   rows={3}
                   value={String(cfg.userPrompt || '')}
-                  onChange={(e) => setConfigField('userPrompt', e.target.value)}
-                  className="w-full p-2.5 rounded-md bg-[#0B0F17] border border-[#232D42] text-xs font-mono text-[#00E5FF] leading-relaxed"
+                  onChange={(val) => setConfigField('userPrompt', val)}
+                  previewCtx={previewCtx}
                 />
               </div>
 
@@ -1309,11 +1485,12 @@ export function NodeInspectorDrawer({
                   className="w-full h-9 px-2.5 rounded-md bg-[#0B0F17] border border-[#232D42] text-xs text-[#E6EDF7]"
                 />
               )}
-              <textarea
+              <ExpressionField
+                multiline
                 rows={4}
                 value={String(cfg.prompt || '')}
-                onChange={(e) => setConfigField('prompt', e.target.value)}
-                className="w-full p-2.5 rounded-md bg-[#0B0F17] border border-[#232D42] text-xs font-mono text-[#00E5FF]"
+                onChange={(val) => setConfigField('prompt', val)}
+                previewCtx={previewCtx}
               />
             </div>
           )}
@@ -1347,10 +1524,10 @@ export function NodeInspectorDrawer({
               </div>
               <div className="space-y-1">
                 <label className="text-xs font-medium text-slate-300">Query / Document Expression</label>
-                <input
+                <ExpressionField
                   value={String(cfg.textExpression || '')}
-                  onChange={(e) => setConfigField('textExpression', e.target.value)}
-                  className="w-full h-9 px-2.5 rounded-md bg-[#0B0F17] border border-[#232D42] text-xs font-mono text-[#00E5FF]"
+                  onChange={(val) => setConfigField('textExpression', val)}
+                  previewCtx={previewCtx}
                 />
               </div>
               <div className="space-y-1">
@@ -1414,7 +1591,7 @@ export function NodeInspectorDrawer({
                 ))}
                 {((cfg.discoveredTools as McpToolInfo[]) || []).length === 0 && (
                   <p className="text-xs text-slate-500">
-                    Click &quot;Discover Tools&quot; to query the live MCP endpoint (`tools/list`). Use `/api/mcp/demo-tools` to test Cipher Flow&apos;s built-in MCP tool server immediately.
+                    Click &quot;Discover Tools&quot; to query the live MCP endpoint (`tools/list`). Use `/api/mcp/demo-tools` to test Kshri Flow&apos;s built-in MCP tool server immediately.
                   </p>
                 )}
               </div>
@@ -1469,6 +1646,70 @@ export function NodeInspectorDrawer({
               </label>
             </div>
           </div>
+
+          {/* Workflow Variables ($vars) */}
+          {onUpdateVariables && (
+            <div className="pt-3 border-t border-[#1E2738] space-y-2">
+              <button
+                onClick={() => setVarsOpen((o) => !o)}
+                className="w-full flex items-center justify-between text-xs font-semibold text-slate-300 hover:text-white"
+              >
+                <span>Workflow Variables ($vars · {Object.keys(workflowVars).length})</span>
+                {varsOpen ? <ChevronDown className="w-3.5 h-3.5 text-slate-400" /> : <ChevronRight className="w-3.5 h-3.5 text-slate-400" />}
+              </button>
+              {varsOpen && (
+                <div className="space-y-2">
+                  {Object.entries(workflowVars).map(([k, v]) => (
+                    <div key={k} className="flex items-center gap-2">
+                      <span className="w-1/3 px-2 py-1 rounded bg-[#0E131E] border border-[#1E2738] text-[11px] font-mono text-[#00E5FF] truncate">
+                        $vars.{k}
+                      </span>
+                      <input
+                        value={v}
+                        onChange={(e) => onUpdateVariables({ ...workflowVars, [k]: e.target.value })}
+                        className="flex-1 h-7 px-2 rounded bg-[#0B0F17] border border-[#232D42] text-xs font-mono text-[#E6EDF7]"
+                      />
+                      <button
+                        onClick={() => {
+                          const next = { ...workflowVars };
+                          delete next[k];
+                          onUpdateVariables(next);
+                        }}
+                        className="p-1 text-slate-500 hover:text-red-400"
+                      >
+                        <Trash2 className="w-3 h-3" />
+                      </button>
+                    </div>
+                  ))}
+                  <div className="flex items-center gap-2">
+                    <input
+                      value={newVarKey}
+                      onChange={(e) => setNewVarKey(e.target.value.replace(/[^a-zA-Z0-9_]/g, ''))}
+                      placeholder="varName"
+                      className="w-1/3 h-8 px-2 rounded bg-[#0B0F17] border border-[#232D42] text-xs font-mono text-[#E6EDF7]"
+                    />
+                    <input
+                      value={newVarVal}
+                      onChange={(e) => setNewVarVal(e.target.value)}
+                      placeholder="value"
+                      className="flex-1 h-8 px-2 rounded bg-[#0B0F17] border border-[#232D42] text-xs font-mono text-[#E6EDF7]"
+                    />
+                    <button
+                      onClick={() => {
+                        if (!newVarKey.trim()) return;
+                        onUpdateVariables({ ...workflowVars, [newVarKey.trim()]: newVarVal });
+                        setNewVarKey('');
+                        setNewVarVal('');
+                      }}
+                      className="h-8 px-2.5 rounded bg-[#172033] border border-[#232D42] hover:border-[#00E5FF] text-xs text-[#00E5FF]"
+                    >
+                      Add
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
         </div>
 
         {/* COLUMN 3: OUTPUT JSON & TOOL CALL TRACE */}
@@ -1524,6 +1765,18 @@ export function NodeInspectorDrawer({
                           <div className="text-slate-400 truncate">args: {JSON.stringify(tc.args)}</div>
                         </div>
                       ))}
+                    </div>
+                  )}
+
+                  {latestLog.outputItems.some((it) => Boolean(it.pairedItem)) && (
+                    <div className="px-2 py-1 rounded bg-[#131926] border border-[#1E2738] text-[10px] font-mono text-slate-400 flex items-center justify-between">
+                      <span>pairedItem lineage</span>
+                      <span className="text-emerald-400 truncate ml-2">
+                        {latestLog.outputItems
+                          .slice(0, 6)
+                          .map((it, idx) => `${idx}→${formatPairedItemLabel(it.pairedItem) || '#0'}`)
+                          .join(' · ')}
+                      </span>
                     </div>
                   )}
 

@@ -112,7 +112,7 @@ export function LeftSidebar({ onAddNode, onLoadTemplate }: LeftSidebarProps) {
                           key={entry.type}
                           draggable
                           onDragStart={(e) => {
-                            e.dataTransfer.setData('application/cipherflow-node', entry.type);
+                            e.dataTransfer.setData('application/kshriflow-node', entry.type);
                             e.dataTransfer.effectAllowed = 'move';
                           }}
                           onClick={() => onAddNode(entry.type)}
