@@ -1,5 +1,6 @@
 import cron, { type ScheduledTask } from 'node-cron';
 import type { WorkflowGraph } from '../src/shared/types';
+import { store } from './storageAdapter';
 import { workflowRunner } from './workflowRunner';
 
 export interface RegisteredCronJob {
@@ -15,7 +16,9 @@ export interface RegisteredCronJob {
 
 /**
  * Real server-side `node-cron` scheduler manager.
- * Automatically restores all active workflows on server boot and syncs on edit/toggle.
+ * Automatically restores all active workflows on server boot, coordinates execution
+ * with a persisted distributed lock (`store.acquireDistributedLock`) so horizontally
+ * scaled replicas never duplicate a scheduled tick, and stops cleanly on SIGTERM/SIGINT.
  */
 class CronManager {
   private tasks = new Map<string, ScheduledTask>();
@@ -36,20 +39,28 @@ class CronManager {
       const task = cron.schedule(
         expr,
         () => {
-          workflowRunner
-            .execute({
-              workflow,
-              ownerId: workflow.ownerId,
+          void (async () => {
+            const minuteBucket = Math.floor(Date.now() / 55_000);
+            const lockKey = `cron:${taskKey}:${minuteBucket}`;
+            const acquired = await store.acquireDistributedLock(lockKey, 50_000);
+            if (!acquired) return;
+
+            const latestWf = (await store.getWorkflow(workflow.id)) || workflow;
+            if (!latestWf.active) return;
+
+            await workflowRunner.execute({
+              workflow: latestWf,
+              ownerId: latestWf.ownerId,
               triggerNodeId: node.id,
               triggerType: `cron:${expr}`,
               triggerPayload: {
                 scheduledAt: new Date().toISOString(),
                 cronExpression: expr,
               },
-            })
-            .catch((err) => {
-              console.error(`[Kshri Flow CronManager] Failed run for ${taskKey}:`, err);
             });
+          })().catch((err) => {
+            console.error(`[Kshri Flow CronManager] Failed run for ${taskKey}:`, err);
+          });
         },
         { timezone }
       );
@@ -78,6 +89,14 @@ class CronManager {
         this.metadata.delete(key);
       }
     }
+  }
+
+  stopAll(): void {
+    for (const task of this.tasks.values()) {
+      task.stop();
+    }
+    this.tasks.clear();
+    this.metadata.clear();
   }
 
   listAll(): RegisteredCronJob[] {

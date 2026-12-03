@@ -9,6 +9,7 @@ import { CredentialVaultModal } from './components/CredentialVaultModal';
 import { ExecutionHistoryModal } from './components/ExecutionHistoryModal';
 import { McpEndpointsModal } from './components/McpEndpointsModal';
 import { AuthModal } from './components/AuthModal';
+import { BillingModal } from './components/BillingModal';
 import { WorkspaceConfirmModal, type WorkspaceMutationSummary } from './components/WorkspaceConfirmModal';
 import { ChatTriggerDrawer } from './components/ChatTriggerDrawer';
 import { getNodeCatalogEntry } from './shared/nodeCatalog';
@@ -20,14 +21,17 @@ import type {
   McpEndpointRecord,
   NodeExecutionLog,
   NodeRunStatus,
+  PlanTier,
   WorkflowEdge,
   WorkflowExecution,
   WorkflowGraph,
   WorkflowNode,
   WorkflowNodeType,
   WorkflowTemplate,
+  WorkspaceUsageRecord,
 } from './shared/types';
 import { computeAutoLayout } from './lib/autoLayout';
+import { exportWorkflowToN8nJson, parseImportedWorkflowJson } from './lib/workflowSerializer';
 import {
   deleteCredentialFromFirestore,
   deleteWorkflowFromFirestore,
@@ -41,6 +45,7 @@ import {
   subscribeCredentials,
   subscribeExecutions,
   subscribeWorkflows,
+  updateUserBillingInFirestore,
 } from './lib/firebase';
 
 const LOCAL_OWNER_ID = 'local_studio_operator';
@@ -113,6 +118,7 @@ function StudioApp() {
   const [executions, setExecutions] = useState<WorkflowExecution[]>([]);
   const [mcpEndpoints, setMcpEndpoints] = useState<McpEndpointRecord[]>([]);
   const [generatedMcpKeys, setGeneratedMcpKeys] = useState<Record<string, string>>({});
+  const [workspaceUsage, setWorkspaceUsage] = useState<WorkspaceUsageRecord | null>(null);
 
   // Live canvas execution telemetry
   const [isExecuting, setIsExecuting] = useState(false);
@@ -125,11 +131,17 @@ function StudioApp() {
   const [latestLogs, setLatestLogs] = useState<Record<string, NodeExecutionLog>>({});
   const [isListeningWebhook, setIsListeningWebhook] = useState(false);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
+  const [saveStatus, setSaveStatus] = useState<'saved' | 'saving'>('saved');
+
+  // Undo / Redo snapshot stacks (scoped per active workflow)
+  const [undoStack, setUndoStack] = useState<WorkflowGraph[]>([]);
+  const [redoStack, setRedoStack] = useState<WorkflowGraph[]>([]);
 
   // Modals & Drawers
   const [vaultOpen, setVaultOpen] = useState(false);
   const [historyOpen, setHistoryOpen] = useState(false);
   const [mcpOpen, setMcpOpen] = useState(false);
+  const [billingOpen, setBillingOpen] = useState(false);
   const [authOpen, setAuthOpen] = useState(false);
   const [chatOpen, setChatOpen] = useState(false);
   const [pendingWorkspaceConfirm, setPendingWorkspaceConfirm] = useState<{
@@ -149,21 +161,50 @@ function StudioApp() {
     setTimeout(() => setToastMessage((prev) => (prev === msg ? null : prev)), 3600);
   }, []);
 
+  const refreshWorkspaceUsage = useCallback(async () => {
+    try {
+      const res = await fetch(`/api/billing/usage?ownerId=${encodeURIComponent(ownerId)}`);
+      if (res.ok) {
+        const data = (await res.json()) as { usage?: WorkspaceUsageRecord };
+        if (data.usage) {
+          setWorkspaceUsage(data.usage);
+        }
+      }
+    } catch {
+      // Ignore transient poll errors
+    }
+  }, [ownerId]);
+
+  useEffect(() => {
+    void refreshWorkspaceUsage();
+  }, [refreshWorkspaceUsage]);
+
   // ---------------------------------------------------------------------------
   // Sync Workflow to Backend Runtime (Webhooks, node-cron, MCP Servers)
   // ---------------------------------------------------------------------------
   const syncWorkflowToServer = useCallback(
-    async (wf: WorkflowGraph, persistFirestore = true) => {
+    async (wf: WorkflowGraph, persistFirestore = true): Promise<boolean> => {
       try {
         const res = await fetch('/api/workflows/sync', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ workflow: wf }),
         });
+        if (res.status === 402) {
+          const data = (await res.json()) as { error?: string; usage?: WorkspaceUsageRecord };
+          if (data.usage) setWorkspaceUsage(data.usage);
+          showToast(data.error || 'Active workflow limit reached. Upgrade your plan in Billing.');
+          setBillingOpen(true);
+          return false;
+        }
         if (res.ok) {
           const data = (await res.json()) as {
             mcpEndpoints?: Array<McpEndpointRecord & { generatedApiKey?: string }>;
+            usage?: WorkspaceUsageRecord;
           };
+          if (data.usage) {
+            setWorkspaceUsage(data.usage);
+          }
           if (data.mcpEndpoints && data.mcpEndpoints.length > 0) {
             setMcpEndpoints((prev) => {
               const map = new Map(prev.map((e) => [e.id, e]));
@@ -190,8 +231,10 @@ function StudioApp() {
           console.error('[Firestore] Save workflow error:', err);
         });
       }
+      setSaveStatus('saved');
+      return true;
     },
-    [user]
+    [showToast, user]
   );
 
   // ---------------------------------------------------------------------------
@@ -394,18 +437,24 @@ function StudioApp() {
   }, [handleTelemetryEvent]);
 
   // ---------------------------------------------------------------------------
-  // Mutate Active Workflow Helper (with debounced persistence & runtime sync)
+  // Mutate Active Workflow Helper (with Undo/Redo history & debounced persistence)
   // ---------------------------------------------------------------------------
   const updateActiveWorkflow = useCallback(
-    (updater: (prev: WorkflowGraph) => WorkflowGraph, immediateSync = false) => {
+    (updater: (prev: WorkflowGraph) => WorkflowGraph, immediateSync = false, recordHistory = true) => {
+      setSaveStatus('saving');
       setWorkflows((prevList) =>
         prevList.map((w) => {
           if (w.id !== activeWorkflow.id) return w;
+          const snapshotBefore = recordHistory ? (JSON.parse(JSON.stringify(w)) as WorkflowGraph) : null;
           const next = updater({
             ...w,
             version: w.version + 1,
             updatedAt: new Date().toISOString(),
           });
+          if (snapshotBefore) {
+            setUndoStack((prev) => [...prev.slice(-39), snapshotBefore]);
+            setRedoStack([]);
+          }
           if (saveDebounceRef.current) clearTimeout(saveDebounceRef.current);
           if (immediateSync) {
             syncWorkflowToServer(next, true).catch(() => {});
@@ -420,6 +469,73 @@ function StudioApp() {
     },
     [activeWorkflow.id, syncWorkflowToServer]
   );
+
+  const handleUndo = useCallback(() => {
+    setUndoStack((prev) => {
+      if (prev.length === 0) return prev;
+      const previous = prev[prev.length - 1];
+      const currentSnapshot = JSON.parse(JSON.stringify(activeWorkflow)) as WorkflowGraph;
+      setRedoStack((r) => [...r.slice(-39), currentSnapshot]);
+      setSaveStatus('saving');
+      setWorkflows((list) => list.map((w) => (w.id === activeWorkflow.id ? previous : w)));
+      syncWorkflowToServer(previous, true).catch(() => {});
+      return prev.slice(0, -1);
+    });
+  }, [activeWorkflow, syncWorkflowToServer]);
+
+  const handleRedo = useCallback(() => {
+    setRedoStack((prev) => {
+      if (prev.length === 0) return prev;
+      const nextState = prev[prev.length - 1];
+      const currentSnapshot = JSON.parse(JSON.stringify(activeWorkflow)) as WorkflowGraph;
+      setUndoStack((u) => [...u.slice(-39), currentSnapshot]);
+      setSaveStatus('saving');
+      setWorkflows((list) => list.map((w) => (w.id === activeWorkflow.id ? nextState : w)));
+      syncWorkflowToServer(nextState, true).catch(() => {});
+      return prev.slice(0, -1);
+    });
+  }, [activeWorkflow, syncWorkflowToServer]);
+
+  // Global Studio Keyboard Shortcuts: Ctrl/Cmd+S (Save), Ctrl/Cmd+Z (Undo), Ctrl/Cmd+Shift+Z / Y (Redo)
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const mod = e.metaKey || e.ctrlKey;
+      if (!mod) return;
+
+      const target = e.target as HTMLElement | null;
+      const isEditingText =
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable ||
+          Boolean(target.closest('.cm-editor')));
+
+      const key = e.key.toLowerCase();
+      if (key === 's') {
+        e.preventDefault();
+        if (saveDebounceRef.current) clearTimeout(saveDebounceRef.current);
+        setSaveStatus('saving');
+        void syncWorkflowToServer(activeWorkflow, true).then(() => {
+          showToast('Workflow saved.');
+        });
+        return;
+      }
+
+      if (isEditingText) return;
+
+      if (key === 'z' && !e.shiftKey) {
+        e.preventDefault();
+        handleUndo();
+      } else if ((key === 'z' && e.shiftKey) || key === 'y') {
+        e.preventDefault();
+        handleRedo();
+      }
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [activeWorkflow, handleRedo, handleUndo, showToast, syncWorkflowToServer]);
 
   // ---------------------------------------------------------------------------
   // Canvas Graph Actions
@@ -449,10 +565,14 @@ function StudioApp() {
   const handleNodesPositionChange = useCallback(
     (updates: Array<{ id: string; position: { x: number; y: number } }>) => {
       const posMap = new Map(updates.map((u) => [u.id, u.position]));
-      updateActiveWorkflow((wf) => ({
-        ...wf,
-        nodes: wf.nodes.map((n) => (posMap.has(n.id) ? { ...n, position: posMap.get(n.id)! } : n)),
-      }));
+      updateActiveWorkflow(
+        (wf) => ({
+          ...wf,
+          nodes: wf.nodes.map((n) => (posMap.has(n.id) ? { ...n, position: posMap.get(n.id)! } : n)),
+        }),
+        false,
+        false
+      );
     },
     [updateActiveWorkflow]
   );
@@ -551,7 +671,16 @@ function StudioApp() {
           }),
         });
 
-        const initData = (await res.json()) as { executionId?: string; error?: string };
+        const initData = (await res.json()) as {
+          executionId?: string;
+          error?: string;
+          usage?: WorkspaceUsageRecord;
+        };
+        if (res.status === 402) {
+          if (initData.usage) setWorkspaceUsage(initData.usage);
+          setBillingOpen(true);
+          throw new Error(initData.error || 'Monthly execution quota reached. Upgrade in Billing.');
+        }
         if (!res.ok || !initData.executionId) {
           throw new Error(initData.error || 'Failed to launch execution');
         }
@@ -564,6 +693,7 @@ function StudioApp() {
             handleTelemetryEvent(ev, targetWf.id);
             if (ev.type === 'execution:complete' || ev.type === 'execution:error') {
               sse.close();
+              void refreshWorkspaceUsage();
               if (ev.type === 'execution:complete' && options?.autoSelectNodeIdOnComplete) {
                 setSelectedNodeId(options.autoSelectNodeIdOnComplete);
               }
@@ -588,7 +718,7 @@ function StudioApp() {
         showToast(err instanceof Error ? err.message : String(err));
       }
     },
-    [activeWorkflow, credentials, handleTelemetryEvent, ownerId, showToast]
+    [activeWorkflow, credentials, handleTelemetryEvent, ownerId, refreshWorkspaceUsage, showToast]
   );
 
   const handleExecuteWorkflow = useCallback(
@@ -829,7 +959,10 @@ function StudioApp() {
       setActiveWorkflowId(remaining[0].id);
       setSelectedNodeId(null);
     }
-    fetch(`/api/workflows/${encodeURIComponent(id)}`, { method: 'DELETE' }).catch(() => {});
+    fetch(`/api/workflows/${encodeURIComponent(id)}?ownerId=${encodeURIComponent(ownerId)}`, {
+      method: 'DELETE',
+      headers: { 'x-owner-id': ownerId },
+    }).catch(() => {});
     if (user?.emailVerified) {
       deleteWorkflowFromFirestore(id).catch(() => {});
     }
@@ -843,36 +976,57 @@ function StudioApp() {
     a.download = `${activeWorkflow.name.toLowerCase().replace(/[^a-z0-9]+/g, '-')}.kshriflow.json`;
     a.click();
     URL.revokeObjectURL(url);
+    showToast('Exported Kshri Flow JSON.');
+  };
+
+  const handleExportN8nJson = () => {
+    const n8nPayload = exportWorkflowToN8nJson(activeWorkflow);
+    const blob = new Blob([JSON.stringify(n8nPayload, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${activeWorkflow.name.toLowerCase().replace(/[^a-z0-9]+/g, '-')}.n8n.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+    showToast('Exported n8n-compatible workflow JSON.');
   };
 
   const handleImportJson = (jsonText: string) => {
     try {
-      const parsed = JSON.parse(jsonText) as Partial<WorkflowGraph>;
-      if (!Array.isArray(parsed.nodes) || !Array.isArray(parsed.edges)) {
-        throw new Error('Invalid Kshri Flow JSON: nodes[] and edges[] are required.');
-      }
-      const imported: WorkflowGraph = {
-        id: `wf_imp_${Date.now().toString(36)}`,
-        ownerId,
-        name: String(parsed.name || 'Imported Workflow').slice(0, 160),
-        description: String(parsed.description || '').slice(0, 1000),
-        active: false,
-        version: 1,
-        tags: Array.isArray(parsed.tags) ? parsed.tags.map(String).slice(0, 10) : ['imported'],
-        nodes: parsed.nodes,
-        edges: parsed.edges,
-        settings: parsed.settings || { timezone: 'UTC', executionTimeoutMs: 60000, saveExecutionData: true },
-        createdAt: new Date().toISOString(),
-        updatedAt: new Date().toISOString(),
-      };
+      const { workflow: imported, detectedFormat } = parseImportedWorkflowJson(jsonText, ownerId);
       setWorkflows((prev) => [imported, ...prev]);
       setActiveWorkflowId(imported.id);
       setSelectedNodeId(null);
       syncWorkflowToServer(imported, true).catch(() => {});
-      showToast(`Imported "${imported.name}".`);
+      showToast(
+        detectedFormat === 'n8n'
+          ? `Imported n8n workflow "${imported.name}" (${imported.nodes.length} nodes).`
+          : `Imported "${imported.name}".`
+      );
     } catch (err) {
       showToast(err instanceof Error ? err.message : 'Failed to parse JSON.');
     }
+  };
+
+  const handleSelectPlan = async (plan: PlanTier) => {
+    const res = await fetch('/api/billing/plan', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ownerId, plan }),
+    });
+    const data = (await res.json()) as { usage?: WorkspaceUsageRecord; error?: string };
+    if (!res.ok || !data.usage) {
+      throw new Error(data.error || 'Failed to switch workspace plan.');
+    }
+    setWorkspaceUsage(data.usage);
+    if (user?.emailVerified) {
+      updateUserBillingInFirestore(
+        data.usage.plan,
+        data.usage.executionsThisMonth,
+        data.usage.billingPeriod
+      ).catch(() => {});
+    }
+    showToast(`Workspace upgraded to ${plan.toUpperCase()} plan.`);
   };
 
   const handleRotateMcpKey = async (serverId: string): Promise<string | null> => {
@@ -918,20 +1072,28 @@ function StudioApp() {
           setSelectedNodeId(null);
           setNodeRunState({});
           setLatestLogs({});
+          setUndoStack([]);
+          setRedoStack([]);
         }}
         onCreateWorkflow={handleCreateWorkflow}
         onDeleteWorkflow={handleDeleteWorkflow}
         onRenameWorkflow={(name) => updateActiveWorkflow((wf) => ({ ...wf, name }), true)}
-        onToggleActive={() => {
-          updateActiveWorkflow((wf) => {
-            const nextActive = !wf.active;
-            showToast(
-              nextActive
-                ? 'Workflow armed: Webhooks, Cron schedules, and MCP Server endpoints are live.'
-                : 'Workflow disarmed.'
-            );
-            return { ...wf, active: nextActive };
-          }, true);
+        onToggleActive={async () => {
+          const nextActive = !activeWorkflow.active;
+          const candidate: WorkflowGraph = {
+            ...activeWorkflow,
+            active: nextActive,
+            version: activeWorkflow.version + 1,
+            updatedAt: new Date().toISOString(),
+          };
+          const ok = await syncWorkflowToServer(candidate, true);
+          if (!ok) return;
+          setWorkflows((prev) => prev.map((w) => (w.id === candidate.id ? candidate : w)));
+          showToast(
+            nextActive
+              ? 'Workflow armed: Webhooks, Cron schedules, and MCP Server endpoints are live.'
+              : 'Workflow disarmed.'
+          );
         }}
         onExecuteWorkflow={() => handleExecuteWorkflow()}
         isExecuting={isExecuting}
@@ -941,7 +1103,12 @@ function StudioApp() {
           syncWorkflowToServer(activeWorkflow, false).catch(() => {});
           setMcpOpen(true);
         }}
+        onOpenBilling={() => {
+          void refreshWorkspaceUsage();
+          setBillingOpen(true);
+        }}
         onExportJson={handleExportJson}
+        onExportN8nJson={handleExportN8nJson}
         onImportJson={handleImportJson}
         user={user}
         hasWorkspaceToken={hasWorkspaceToken}
@@ -953,6 +1120,8 @@ function StudioApp() {
         }}
         credentialCount={credentials.length}
         executionCount={executions.length}
+        workspaceUsage={workspaceUsage}
+        saveStatus={saveStatus}
       />
 
       {/* 3-Pane Studio Workspace */}
@@ -962,36 +1131,42 @@ function StudioApp() {
           onLoadTemplate={handleLoadTemplate}
         />
 
-        <WorkflowCanvas
-          workflow={activeWorkflow}
-          selectedNodeId={selectedNodeId}
-          nodeRunState={nodeRunState}
-          activeEdgeIds={activeEdgeIds}
-          edgeItemCounts={edgeItemCounts}
-          latestLogs={latestLogs}
-          onSelectNode={setSelectedNodeId}
-          onNodesPositionChange={handleNodesPositionChange}
-          onConnectEdge={handleConnectEdge}
-          onDeleteEdge={handleDeleteEdge}
-          onDeleteNode={handleDeleteNode}
-          onDropNewNode={(type, pos) => addNodeToCanvas(type, pos)}
-          onAutoLayout={() =>
-            updateActiveWorkflow(
-              (wf) => ({ ...wf, nodes: computeAutoLayout(wf.nodes, wf.edges) }),
-              true
-            )
-          }
-          onClearRunState={() => {
-            setNodeRunState({});
-            setActiveEdgeIds(new Set());
-            setEdgeItemCounts({});
-            setLatestLogs({});
-          }}
-          onUpdateSticky={handleUpdateSticky}
-          onOpenChatPreview={() => setChatOpen(true)}
-          onRunDemoTest={handleRunDemoTest}
-          isExecuting={isExecuting}
-        />
+        <ErrorBoundary>
+          <WorkflowCanvas
+            workflow={activeWorkflow}
+            selectedNodeId={selectedNodeId}
+            nodeRunState={nodeRunState}
+            activeEdgeIds={activeEdgeIds}
+            edgeItemCounts={edgeItemCounts}
+            latestLogs={latestLogs}
+            onSelectNode={setSelectedNodeId}
+            onNodesPositionChange={handleNodesPositionChange}
+            onConnectEdge={handleConnectEdge}
+            onDeleteEdge={handleDeleteEdge}
+            onDeleteNode={handleDeleteNode}
+            onDropNewNode={(type, pos) => addNodeToCanvas(type, pos)}
+            onAutoLayout={() =>
+              updateActiveWorkflow(
+                (wf) => ({ ...wf, nodes: computeAutoLayout(wf.nodes, wf.edges) }),
+                true
+              )
+            }
+            onClearRunState={() => {
+              setNodeRunState({});
+              setActiveEdgeIds(new Set());
+              setEdgeItemCounts({});
+              setLatestLogs({});
+            }}
+            onUpdateSticky={handleUpdateSticky}
+            onOpenChatPreview={() => setChatOpen(true)}
+            onRunDemoTest={handleRunDemoTest}
+            isExecuting={isExecuting}
+            canUndo={undoStack.length > 0}
+            canRedo={redoStack.length > 0}
+            onUndo={handleUndo}
+            onRedo={handleRedo}
+          />
+        </ErrorBoundary>
 
         {selectedNode && selectedNode.type !== 'sticky_note' && (
           <NodeInspectorDrawer
@@ -1033,6 +1208,17 @@ function StudioApp() {
             onOpenAuth={() => setAuthOpen(true)}
             onStartWebhookListen={handleStartWebhookListen}
             isListeningWebhook={isListeningWebhook}
+            mcpEndpoints={mcpEndpoints}
+            generatedMcpKeys={generatedMcpKeys}
+            onRotateMcpKey={handleRotateMcpKey}
+            onOpenMcpHub={() => {
+              syncWorkflowToServer(activeWorkflow, false).catch(() => {});
+              setMcpOpen(true);
+            }}
+            onOpenBilling={() => {
+              void refreshWorkspaceUsage();
+              setBillingOpen(true);
+            }}
           />
         )}
 
@@ -1100,6 +1286,13 @@ function StudioApp() {
         generatedKeys={generatedMcpKeys}
         ownerId={ownerId}
         onRotateKey={handleRotateMcpKey}
+      />
+
+      <BillingModal
+        open={billingOpen}
+        onClose={() => setBillingOpen(false)}
+        usage={workspaceUsage}
+        onSelectPlan={handleSelectPlan}
       />
 
       <AuthModal

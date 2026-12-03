@@ -8,7 +8,7 @@ import crypto from 'crypto';
 const EPHEMERAL_DEV_KEY = crypto.randomBytes(32);
 
 function getMasterKey(): Buffer {
-  const raw = process.env.CREDENTIAL_ENCRYPTION_KEY?.trim();
+  const raw = (process.env.ENCRYPTION_MASTER_KEY || process.env.CREDENTIAL_ENCRYPTION_KEY)?.trim();
   if (!raw) {
     return EPHEMERAL_DEV_KEY;
   }
@@ -76,3 +76,29 @@ export function verifyHmacSha256(rawBody: string, signatureHeader: string, secre
   const normalized = signatureHeader.replace(/^sha256=/i, '').trim();
   return timingSafeEqualHex(expected, normalized);
 }
+
+/**
+ * Verifies Stripe `Stripe-Signature` header (`t=<timestamp>,v1=<hex>`) using HMAC-SHA256.
+ */
+export function verifyStripeWebhookSignature(
+  rawBody: string,
+  stripeSigHeader: string,
+  webhookSecret: string,
+  toleranceSec = 300
+): boolean {
+  if (!stripeSigHeader || !webhookSecret) return false;
+  const parts = stripeSigHeader.split(',').reduce<Record<string, string>>((acc, item) => {
+    const [k, v] = item.split('=');
+    if (k && v) acc[k.trim()] = v.trim();
+    return acc;
+  }, {});
+  const timestamp = Number(parts.t);
+  const signature = parts.v1;
+  if (!timestamp || !signature) return false;
+  if (Math.abs(Math.floor(Date.now() / 1000) - timestamp) > toleranceSec) return false;
+
+  const signedPayload = `${timestamp}.${rawBody}`;
+  const expected = crypto.createHmac('sha256', webhookSecret).update(signedPayload, 'utf8').digest('hex');
+  return timingSafeEqualHex(expected, signature);
+}
+

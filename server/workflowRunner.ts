@@ -45,6 +45,40 @@ export class WorkflowRunner {
     const startedAt = new Date().toISOString();
     const startMs = Date.now();
 
+    // Enforce per-tenant monthly execution quota (demoDryRun exempt for instant onboarding)
+    if (!params.demoDryRun) {
+      const usage = await store.getWorkspaceUsage(ownerId);
+      if (usage.executionsThisMonth >= usage.limits.maxExecutionsPerMonth) {
+        const quotaMsg = `Monthly execution limit reached (${usage.executionsThisMonth}/${usage.limits.maxExecutionsPerMonth}) on the ${usage.plan.toUpperCase()} plan. Upgrade your workspace in Billing to continue.`;
+        const blockedExec: WorkflowExecution = {
+          id: executionId,
+          ownerId,
+          workflowId: workflow.id,
+          workflowName: workflow.name,
+          status: 'error',
+          triggerType: params.triggerType || 'manual',
+          triggerPayload: params.triggerPayload || {},
+          startedAt,
+          finishedAt: new Date().toISOString(),
+          durationMs: Date.now() - startMs,
+          nodeLogs: [],
+          error: quotaMsg,
+        };
+        await store.saveExecution(blockedExec);
+        emitLiveEvent({
+          type: 'execution:error',
+          executionId,
+          workflowId: workflow.id,
+          status: 'error',
+          error: quotaMsg,
+          execution: blockedExec,
+          timestamp: blockedExec.finishedAt!,
+        });
+        return blockedExec;
+      }
+      await store.incrementExecutionCount(ownerId);
+    }
+
     const execution: WorkflowExecution = {
       id: executionId,
       ownerId,

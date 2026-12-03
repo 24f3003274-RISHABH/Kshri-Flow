@@ -1,7 +1,9 @@
 import { useEffect, useState } from 'react';
 import type { User } from 'firebase/auth';
 import {
+  Check,
   CheckCircle2,
+  Copy,
   ExternalLink,
   KeyRound,
   Loader2,
@@ -120,6 +122,7 @@ export function CredentialVaultModal({
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
+  const [copiedCallback, setCopiedCallback] = useState(false);
 
   useEffect(() => {
     if (!open) return;
@@ -425,16 +428,52 @@ export function CredentialVaultModal({
                 </div>
 
                 {customOAuthInfo && (
-                  <div className="p-3 rounded-lg bg-[#0B0F17] border border-[#1E2738] text-[11px] text-slate-400 space-y-1">
-                    <div className="flex items-center justify-between text-slate-300 font-medium">
-                      <span>OAuth 2.0 Callback Endpoint</span>
-                      <span className={customOAuthInfo.configured ? 'text-emerald-400' : 'text-cyan-400'}>
-                        {customOAuthInfo.configured ? 'Custom Offline Client Active' : '1P Workspace OAuth Ready'}
+                  <div className="p-3 rounded-lg bg-[#0B0F17] border border-[#1E2738] text-[11px] text-slate-400 space-y-2">
+                    <div className="flex items-center justify-between gap-2 text-slate-300 font-medium">
+                      <span>Active OAuth 2.0 Redirect URI</span>
+                      <span
+                        className={customOAuthInfo.configured ? 'text-emerald-400' : 'text-cyan-400'}
+                        title={
+                          customOAuthInfo.configured
+                            ? 'Custom GOOGLE_CLIENT_ID & GOOGLE_CLIENT_SECRET detected on server'
+                            : 'GOOGLE_CLIENT_ID / GOOGLE_CLIENT_SECRET optional — using built-in 1P Google Workspace OAuth right now. Paste this Redirect URI into Google Cloud Console when deploying to a custom domain.'
+                        }
+                      >
+                        {customOAuthInfo.configured ? 'Custom Offline Client Active' : 'Built-in Workspace OAuth Active'}
                       </span>
                     </div>
-                    <div className="font-mono text-[10.5px] text-slate-400 break-all">
-                      {customOAuthInfo.callbackUrl}
+                    <div className="flex items-center justify-between gap-2 px-2.5 py-2 rounded bg-[#131926] border border-[#232D42]">
+                      <code className="font-mono text-[10.5px] text-slate-200 break-all select-all">
+                        {customOAuthInfo.callbackUrl}
+                      </code>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          navigator.clipboard?.writeText(customOAuthInfo.callbackUrl).catch(() => {});
+                          setCopiedCallback(true);
+                          setTimeout(() => setCopiedCallback(false), 1600);
+                        }}
+                        className="px-2 py-1 rounded bg-[#1A2438] hover:bg-[#24324D] border border-[#2E3F60] text-[11px] text-[#00E5FF] inline-flex items-center gap-1 shrink-0 transition-colors"
+                        title="Copy active OAuth Redirect URI for Google Cloud Console"
+                      >
+                        {copiedCallback ? <Check className="w-3 h-3 text-emerald-400" /> : <Copy className="w-3 h-3" />}
+                        <span>{copiedCallback ? 'Copied' : 'Copy'}</span>
+                      </button>
                     </div>
+                    {!customOAuthInfo.configured && (
+                      <p className="text-[10.5px] text-slate-500 leading-relaxed">
+                        Auto-detected from this deployment’s live URL. Custom <code className="text-slate-300">GOOGLE_CLIENT_ID</code> /{' '}
+                        <code className="text-slate-300">GOOGLE_CLIENT_SECRET</code> are optional — you can sign in with Google right now or use the{' '}
+                        <button
+                          type="button"
+                          onClick={() => setActiveTab('app_password')}
+                          className="text-[#00E5FF] hover:underline"
+                        >
+                          Gmail App Password
+                        </button>{' '}
+                        tab to send real emails in 30 seconds.
+                      </p>
+                    )}
                   </div>
                 )}
               </div>

@@ -101,13 +101,15 @@ export function McpEndpointsModal({
               </div>
             ) : (
               endpoints.map((ep) => {
-                const endpointUrl = `${window.location.origin}/api/mcp/server/${ep.id}`;
+                const endpointUrl = `${window.location.origin}/api/mcp/server/${ep.workflowId}`;
+                const sseEndpointUrl = `${window.location.origin}/api/mcp/server/${ep.workflowId}/sse`;
                 const apiKey = generatedKeys[ep.id];
                 const clientSnippet = JSON.stringify(
                   {
                     mcpServers: {
                       [ep.id]: {
                         url: endpointUrl,
+                        transport: 'streamable-http',
                         headers: {
                           Authorization: `Bearer ${apiKey || '<ROTATE_KEY_TO_REVEAL>'}`,
                         },
@@ -127,6 +129,9 @@ export function McpEndpointsModal({
                       <div>
                         <div className="text-sm font-semibold text-[#E6EDF7]">{ep.name}</div>
                         <div className="text-[11px] font-mono text-emerald-400 mt-0.5">{endpointUrl}</div>
+                        <div className="text-[10.5px] font-mono text-slate-500 mt-0.5">
+                          SSE: {sseEndpointUrl} · Alias: /api/mcp/server/{ep.id}
+                        </div>
                         <div className="text-[11px] text-slate-400 mt-0.5">
                           Status: {ep.active ? 'Armed (Active)' : 'Inactive — toggle workflow Active to accept calls'} · Key: {ep.keyPrefix}
                         </div>

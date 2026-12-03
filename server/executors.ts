@@ -10,7 +10,7 @@ import {
 } from './expressionEngine';
 import { decryptSecretPayload } from './cryptoVault';
 import { store } from './storageAdapter';
-import { validateOutboundUrl } from './ssrfGuard';
+import { validateOutboundUrlWithDns } from './ssrfGuard';
 import {
   embedTextGemini,
   runGeminiAgent,
@@ -541,7 +541,7 @@ export async function executeWorkflowNode(
         const exprCtx = buildExprContext(item, idx, items, ctx, node.id);
         const method = String(cfg.method || 'GET').toUpperCase();
         const rawUrl = String(evaluateExpressionString(String(cfg.url || ''), exprCtx));
-        const safeUrl = validateOutboundUrl(rawUrl, { allowLocalMcpPath: true });
+        const safeUrl = await validateOutboundUrlWithDns(rawUrl, { allowLocalMcpPath: true });
 
         const urlObj = new URL(safeUrl);
         if (typeof cfg.queryParamsJson === 'string' && cfg.queryParamsJson.trim()) {
@@ -882,7 +882,7 @@ export async function executeWorkflowNode(
           if (!rawWebhook) {
             throw new Error(`${provider} Webhook URL is required (or attach a Credential Vault secret).`);
           }
-          const safeUrl = validateOutboundUrl(rawWebhook);
+          const safeUrl = await validateOutboundUrlWithDns(rawWebhook);
           const payload = provider === 'discord' ? { content: message } : { text: message };
           const res = await fetch(safeUrl, {
             method: 'POST',
@@ -943,7 +943,7 @@ export async function executeWorkflowNode(
       if (!endpointUrl || !table) {
         throw new Error('Database Query requires a REST/Supabase Endpoint URL and Table name.');
       }
-      const safeBase = validateOutboundUrl(endpointUrl);
+      const safeBase = await validateOutboundUrlWithDns(endpointUrl);
       const out: ExecutionItem[] = [];
 
       for (let idx = 0; idx < items.length; idx++) {

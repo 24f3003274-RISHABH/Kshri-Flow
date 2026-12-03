@@ -1,6 +1,7 @@
 import type { Request, Response } from 'express';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
+import { SSEServerTransport } from '@modelcontextprotocol/sdk/server/sse.js';
 import {
   CallToolRequestSchema,
   ListToolsRequestSchema,
@@ -8,10 +9,23 @@ import {
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
 import { SSEClientTransport } from '@modelcontextprotocol/sdk/client/sse.js';
-import type { McpToolInfo, WorkflowGraph, WorkflowNode } from '../src/shared/types';
+import type { McpEndpointRecord, McpToolInfo, WorkflowGraph, WorkflowNode } from '../src/shared/types';
 import { store } from './storageAdapter';
 import { hashApiKey, timingSafeEqualHex } from './cryptoVault';
-import { validateOutboundUrl } from './ssrfGuard';
+import { validateOutboundUrlWithDns } from './ssrfGuard';
+
+export type McpWorkflowExecuteFn = (
+  workflow: WorkflowGraph,
+  triggerNodeId: string,
+  payload: Record<string, unknown>,
+  triggerType: string
+) => Promise<{ status: string; output: unknown; executionId: string; error?: string }>;
+
+// Active SSE MCP server sessions (for legacy SSE clients alongside Streamable HTTP)
+const activeSseSessions = new Map<
+  string,
+  { transport: SSEServerTransport; server: Server; endpointId: string; ownerId: string }
+>();
 
 /**
  * Extracts callable MCP Tool definitions from any workflow containing an `mcp_server_trigger`.
@@ -82,37 +96,34 @@ export function extractMcpToolsFromWorkflow(workflow: WorkflowGraph): McpToolInf
 }
 
 /**
- * Handles incoming Streamable HTTP MCP requests for any user-exposed Kshri Flow MCP Server
- * at `/api/mcp/server/:serverId`, authenticated via Bearer API key.
+ * Authenticates an incoming MCP Server request by looking up either `:workflowId` or `:serverId`,
+ * enforcing active workflow status, and validating the Bearer API key in constant time.
  */
-export async function handleWorkflowMcpServerRequest(
+async function authorizeWorkflowMcpEndpoint(
   req: Request,
-  res: Response,
-  executeWorkflowFn: (
-    workflow: WorkflowGraph,
-    triggerNodeId: string,
-    payload: Record<string, unknown>,
-    triggerType: string
-  ) => Promise<{ status: string; output: unknown; executionId: string; error?: string }>
-): Promise<void> {
-  const serverId = req.params.serverId;
-  const endpoint = await store.getMcpEndpoint(serverId);
+  res: Response
+): Promise<{ endpoint: McpEndpointRecord; workflow: WorkflowGraph } | null> {
+  const targetId = String(req.params.serverId || req.params.workflowId || '').trim();
+  const endpoint = await store.getMcpEndpointByIdOrWorkflow(targetId);
   if (!endpoint) {
     res.status(404).json({
       jsonrpc: '2.0',
-      error: { code: -32004, message: `MCP Server "${serverId}" not found or not synced.` },
+      error: { code: -32004, message: `MCP Server "${targetId}" not found or not synced.` },
       id: null,
     });
-    return;
+    return null;
   }
 
   if (!endpoint.active) {
     res.status(403).json({
       jsonrpc: '2.0',
-      error: { code: -32003, message: `MCP Server "${serverId}" is currently inactive. Toggle workflow active to arm.` },
+      error: {
+        code: -32003,
+        message: `MCP Server "${targetId}" is currently inactive. Toggle workflow Active to arm.`,
+      },
       id: null,
     });
-    return;
+    return null;
   }
 
   // Verify Bearer API Key using timing-safe SHA-256 hash comparison
@@ -124,7 +135,7 @@ export async function handleWorkflowMcpServerRequest(
       error: { code: -32001, message: 'Unauthorized: valid Bearer API key required.' },
       id: null,
     });
-    return;
+    return null;
   }
 
   const workflow = await store.getWorkflow(endpoint.workflowId);
@@ -134,9 +145,17 @@ export async function handleWorkflowMcpServerRequest(
       error: { code: -32004, message: 'Backing workflow no longer exists.' },
       id: null,
     });
-    return;
+    return null;
   }
 
+  return { endpoint, workflow };
+}
+
+function buildWorkflowMcpServerInstance(
+  endpoint: McpEndpointRecord,
+  workflow: WorkflowGraph,
+  executeWorkflowFn: McpWorkflowExecuteFn
+): Server {
   const tools = extractMcpToolsFromWorkflow(workflow);
   const mcpServer = new Server(
     { name: endpoint.name || 'kshri-flow-mcp-server', version: '1.0.0' },
@@ -160,7 +179,7 @@ export async function handleWorkflowMcpServerRequest(
     if (!matched) {
       return {
         isError: true,
-        content: [{ type: 'text', text: `Unknown MCP tool "${toolName}" on server "${serverId}".` }],
+        content: [{ type: 'text', text: `Unknown MCP tool "${toolName}" on server "${endpoint.id}".` }],
       };
     }
 
@@ -168,7 +187,7 @@ export async function handleWorkflowMcpServerRequest(
       workflow,
       matched.targetNodeId || workflow.nodes.find((n) => n.type === 'mcp_server_trigger')?.id || '',
       args,
-      `mcp:${serverId}/${toolName}`
+      `mcp:${endpoint.workflowId}/${toolName}`
     );
 
     if (runResult.status === 'error') {
@@ -185,6 +204,7 @@ export async function handleWorkflowMcpServerRequest(
           text: JSON.stringify(
             {
               executionId: runResult.executionId,
+              workflowId: workflow.id,
               tool: toolName,
               result: runResult.output,
             },
@@ -195,6 +215,25 @@ export async function handleWorkflowMcpServerRequest(
       ],
     };
   });
+
+  return mcpServer;
+}
+
+/**
+ * Handles incoming Streamable HTTP MCP requests for any user-exposed Kshri Flow MCP Server
+ * at `/api/mcp/server/:workflowId` (or custom `:serverId`), authenticated via Bearer API key.
+ * Responds to `initialize`, `tools/list`, and `tools/call` via `@modelcontextprotocol/sdk`.
+ */
+export async function handleWorkflowMcpServerRequest(
+  req: Request,
+  res: Response,
+  executeWorkflowFn: McpWorkflowExecuteFn
+): Promise<void> {
+  const authorized = await authorizeWorkflowMcpEndpoint(req, res);
+  if (!authorized) return;
+
+  const { endpoint, workflow } = authorized;
+  const mcpServer = buildWorkflowMcpServerInstance(endpoint, workflow, executeWorkflowFn);
 
   const transport = new StreamableHTTPServerTransport({
     sessionIdGenerator: undefined,
@@ -208,6 +247,61 @@ export async function handleWorkflowMcpServerRequest(
 
   await mcpServer.connect(transport);
   await transport.handleRequest(req, res, req.body);
+}
+
+/**
+ * Handles legacy SSE MCP connection handshake at `GET /api/mcp/server/:serverId/sse`
+ * for MCP clients that connect via Server-Sent Events transport.
+ */
+export async function handleWorkflowMcpSseConnect(
+  req: Request,
+  res: Response,
+  executeWorkflowFn: McpWorkflowExecuteFn
+): Promise<void> {
+  const authorized = await authorizeWorkflowMcpEndpoint(req, res);
+  if (!authorized) return;
+
+  const { endpoint, workflow } = authorized;
+  const targetId = String(req.params.serverId || workflow.id);
+  const mcpServer = buildWorkflowMcpServerInstance(endpoint, workflow, executeWorkflowFn);
+  const messageEndpoint = `/api/mcp/server/${encodeURIComponent(targetId)}/messages`;
+  const transport = new SSEServerTransport(messageEndpoint, res);
+
+  activeSseSessions.set(transport.sessionId, {
+    transport,
+    server: mcpServer,
+    endpointId: endpoint.id,
+    ownerId: endpoint.ownerId,
+  });
+
+  res.on('close', () => {
+    activeSseSessions.delete(transport.sessionId);
+    mcpServer.close().catch(() => {});
+  });
+
+  await mcpServer.connect(transport);
+}
+
+/**
+ * Handles incoming JSON-RPC POST messages for an active SSE MCP session
+ * at `POST /api/mcp/server/:serverId/messages?sessionId=...`.
+ */
+export async function handleWorkflowMcpSseMessage(req: Request, res: Response): Promise<void> {
+  const authorized = await authorizeWorkflowMcpEndpoint(req, res);
+  if (!authorized) return;
+
+  const sessionId = String(req.query.sessionId || '').trim();
+  const session = activeSseSessions.get(sessionId);
+  if (!session || session.endpointId !== authorized.endpoint.id) {
+    res.status(404).json({
+      jsonrpc: '2.0',
+      error: { code: -32004, message: 'Active MCP SSE session not found or expired.' },
+      id: null,
+    });
+    return;
+  }
+
+  await session.transport.handlePostMessage(req, res, req.body);
 }
 
 /**
@@ -399,7 +493,7 @@ async function withMcpClient<T>(
   headers: Record<string, string>,
   fn: (client: Client) => Promise<T>
 ): Promise<T> {
-  const safeUrl = validateOutboundUrl(rawServerUrl, { allowLocalMcpPath: true });
+  const safeUrl = await validateOutboundUrlWithDns(rawServerUrl, { allowLocalMcpPath: true });
   const targetUrl = new URL(safeUrl);
 
   const client = new Client(

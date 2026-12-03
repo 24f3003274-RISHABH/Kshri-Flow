@@ -26,6 +26,7 @@ import {
 import type {
   CredentialRecord,
   ExecutionItem,
+  McpEndpointRecord,
   McpToolInfo,
   NodeExecutionLog,
   WorkflowGraph,
@@ -36,6 +37,7 @@ import { NodeIcon } from './NodeIcon';
 import { EXPRESSION_DRAG_MIME, ExpressionField } from './ExpressionField';
 import type { PreviewEvalContext } from '../lib/expressionPreview';
 import { getWorkspaceAccessToken } from '../lib/firebase';
+import { formatActionableNodeError } from '../lib/errorFormatter';
 
 interface NodeInspectorDrawerProps {
   workflow: WorkflowGraph;
@@ -56,6 +58,11 @@ interface NodeInspectorDrawerProps {
   onOpenAuth: () => void;
   onStartWebhookListen: (hookPath: string) => Promise<void>;
   isListeningWebhook: boolean;
+  mcpEndpoints?: McpEndpointRecord[];
+  generatedMcpKeys?: Record<string, string>;
+  onRotateMcpKey?: (serverId: string) => Promise<string | null>;
+  onOpenMcpHub?: () => void;
+  onOpenBilling?: () => void;
 }
 
 function extractFlatPaths(obj: Record<string, unknown>, prefix = '$json', maxCount = 24): Array<{ path: string; preview: string }> {
@@ -105,12 +112,21 @@ export function NodeInspectorDrawer({
   onOpenAuth,
   onStartWebhookListen,
   isListeningWebhook,
+  mcpEndpoints = [],
+  generatedMcpKeys = {},
+  onRotateMcpKey,
+  onOpenMcpHub,
+  onOpenBilling,
 }: NodeInspectorDrawerProps) {
   const [expanded, setExpanded] = useState(true);
   const [copiedExpr, setCopiedExpr] = useState<string | null>(null);
   const [discoveringMcp, setDiscoveringMcp] = useState(false);
   const [mcpError, setMcpError] = useState<string | null>(null);
   const [copiedWebhook, setCopiedWebhook] = useState(false);
+  const [copiedMcpConfig, setCopiedMcpConfig] = useState(false);
+  const [rotatingMcpKey, setRotatingMcpKey] = useState(false);
+  const [testingMcpTool, setTestingMcpTool] = useState<string | null>(null);
+  const [mcpTestResult, setMcpTestResult] = useState<string | null>(null);
   const [sendingTestHook, setSendingTestHook] = useState(false);
   const [previewItemIdx, setPreviewItemIdx] = useState(0);
   const [ancestorsOpen, setAncestorsOpen] = useState(false);
@@ -224,7 +240,74 @@ export function NodeInspectorDrawer({
   };
 
   const webhookFullUrl = `${window.location.origin}/api/webhooks/${workflow.id}/${String(cfg.path || 'incoming-hook').replace(/^\/+/, '')}`;
-  const mcpServerFullUrl = `${window.location.origin}/api/mcp/server/${String(cfg.serverId || `mcp_${workflow.id}`)}`;
+  const mcpServerWorkflowUrl = `${window.location.origin}/api/mcp/server/${workflow.id}`;
+  const mcpServerSseUrl = `${window.location.origin}/api/mcp/server/${workflow.id}/sse`;
+  const matchedMcpEndpoint = mcpEndpoints.find(
+    (e) => e.workflowId === workflow.id || e.id === String(cfg.serverId || '')
+  );
+  const activeMcpBearerKey =
+    (matchedMcpEndpoint ? generatedMcpKeys[matchedMcpEndpoint.id] : undefined) ||
+    generatedMcpKeys[String(cfg.serverId || `mcp_${workflow.id}`)];
+
+  const handleCopyClaudeCursorConfig = () => {
+    const serverKey = String(cfg.serverId || workflow.id)
+      .toLowerCase()
+      .replace(/[^a-z0-9_-]/g, '-');
+    const configSnippet = JSON.stringify(
+      {
+        mcpServers: {
+          [serverKey]: {
+            url: mcpServerWorkflowUrl,
+            transport: 'streamable-http',
+            headers: {
+              Authorization: `Bearer ${activeMcpBearerKey || '<CLICK_ROTATE_KEY_TO_REVEAL>'}`,
+            },
+          },
+        },
+      },
+      null,
+      2
+    );
+    navigator.clipboard?.writeText(configSnippet).catch(() => {});
+    setCopiedMcpConfig(true);
+    setTimeout(() => setCopiedMcpConfig(false), 1800);
+  };
+
+  const handleTestMcpToolCall = async (toolName: string) => {
+    const serverUrl = String(cfg.serverUrl || '').trim();
+    if (!serverUrl) return;
+    setTestingMcpTool(toolName);
+    setMcpTestResult(null);
+    setMcpError(null);
+    try {
+      const sampleArgs =
+        toolName === 'calculate_metrics'
+          ? { values: [12, 24, 36, 48], label: 'test_series' }
+          : toolName === 'fetch_github_repo_info'
+            ? { repo: 'modelcontextprotocol/typescript-sdk' }
+            : toolName === 'get_system_time'
+              ? { timezone: 'UTC' }
+              : {};
+      const res = await fetch('/api/mcp/client/call', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          serverUrl,
+          transport: cfg.transport || 'streamable_http',
+          toolName,
+          args: sampleArgs,
+          authHeaderName: cfg.authHeaderName || 'Authorization',
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Tool call failed');
+      setMcpTestResult(JSON.stringify(data.result, null, 2));
+    } catch (err) {
+      setMcpError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setTestingMcpTool(null);
+    }
+  };
 
   const handleFireTestWebhook = async () => {
     setSendingTestHook(true);
@@ -600,6 +683,42 @@ export function NodeInspectorDrawer({
 
         {/* COLUMN 2: NODE CONFIGURATION & EXPRESSION EDITOR */}
         <div className="flex flex-col min-h-0 overflow-y-auto p-4 space-y-4 bg-[#101521]">
+          {/* Actionable Error Recovery Banner */}
+          {latestLog?.status === 'error' && latestLog.error && (() => {
+            const info = formatActionableNodeError(latestLog.error);
+            return (
+              <div className="p-3 rounded-lg bg-red-500/10 border border-red-500/35 flex items-start justify-between gap-3">
+                <div className="flex items-start gap-2.5 min-w-0">
+                  <AlertCircle className="w-4 h-4 text-red-400 shrink-0 mt-0.5" />
+                  <div className="min-w-0">
+                    <div className="text-xs font-semibold text-red-200">{info.title}</div>
+                    <p className="text-[11px] text-red-200/80 mt-0.5 leading-relaxed">{info.guidance}</p>
+                    {info.rawError !== info.guidance && (
+                      <div className="text-[10.5px] font-mono text-red-300/75 mt-1 break-words">
+                        {info.rawError}
+                      </div>
+                    )}
+                  </div>
+                </div>
+                {info.actionKind && info.actionLabel && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (info.actionKind === 'reconnect_google' || info.actionKind === 'open_vault') {
+                        onOpenVault();
+                      } else if (info.actionKind === 'open_billing') {
+                        onOpenBilling?.();
+                      }
+                    }}
+                    className="px-2.5 py-1.5 rounded-md bg-red-500/20 hover:bg-red-500/30 border border-red-400/40 text-[11px] font-semibold text-red-100 whitespace-nowrap shrink-0 transition-colors"
+                  >
+                    {info.actionLabel}
+                  </button>
+                )}
+              </div>
+            );
+          })()}
+
           {/* Google Workspace OAuth Notice */}
           {isWorkspaceNode && (
             <div className="p-3 rounded-lg bg-[#131926] border border-[#232D42] flex items-center justify-between gap-3">
@@ -964,19 +1083,76 @@ export function NodeInspectorDrawer({
 
           {node.type === 'mcp_server_trigger' && (
             <div className="space-y-3">
-              <div className="p-3 rounded-lg bg-[#0B0F17] border border-[#10B981]/30 space-y-1.5">
-                <div className="text-[11px] font-medium text-emerald-400">Streamable HTTP MCP Endpoint</div>
-                <div className="text-[11px] font-mono text-slate-200 break-all">{mcpServerFullUrl}</div>
-                <div className="text-[11px] text-slate-400">
-                  Open MCP Hub in the top bar to view Bearer API Key and Claude Desktop / Cursor config.
+              <div className="p-3 rounded-lg bg-[#0B0F17] border border-[#10B981]/35 space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[11px] font-medium text-emerald-400">
+                    Streamable HTTP &amp; SSE MCP Endpoint
+                  </span>
+                  <span className="text-[10px] font-mono text-slate-400">
+                    {workflow.active ? 'Armed (Live)' : 'Inactive — toggle Active'}
+                  </span>
+                </div>
+                <div className="text-[11px] font-mono text-slate-200 break-all">{mcpServerWorkflowUrl}</div>
+                <div className="text-[10px] font-mono text-slate-500 break-all">
+                  SSE fallback: {mcpServerSseUrl}
+                </div>
+
+                {activeMcpBearerKey ? (
+                  <div className="px-2 py-1.5 rounded bg-[#131926] border border-amber-500/30 text-[10.5px] font-mono text-amber-200 truncate">
+                    Bearer {activeMcpBearerKey}
+                  </div>
+                ) : (
+                  <div className="text-[11px] text-slate-400">
+                    Bearer Key: <span className="font-mono text-slate-300">{matchedMcpEndpoint?.keyPrefix || 'Not rotated yet'}</span>
+                  </div>
+                )}
+
+                <div className="flex flex-wrap items-center gap-2 pt-1">
+                  <button
+                    type="button"
+                    onClick={handleCopyClaudeCursorConfig}
+                    className="h-8 px-3 rounded-md bg-[#10B981] hover:bg-[#34D399] text-[#0B0F17] text-xs font-semibold inline-flex items-center gap-1.5 transition-colors cursor-pointer"
+                  >
+                    {copiedMcpConfig ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                    <span>
+                      {copiedMcpConfig ? 'Copied Config JSON!' : 'Copy Claude Desktop / Cursor MCP Config'}
+                    </span>
+                  </button>
+
+                  {onRotateMcpKey && (
+                    <button
+                      type="button"
+                      disabled={rotatingMcpKey}
+                      onClick={async () => {
+                        setRotatingMcpKey(true);
+                        await onRotateMcpKey(matchedMcpEndpoint?.id || workflow.id);
+                        setRotatingMcpKey(false);
+                      }}
+                      className="h-8 px-2.5 rounded-md bg-[#131926] border border-[#232D42] hover:border-[#00E5FF] text-xs text-slate-200 inline-flex items-center gap-1.5"
+                    >
+                      <RefreshCw className={`w-3 h-3 ${rotatingMcpKey ? 'animate-spin' : ''}`} />
+                      <span>Rotate Key</span>
+                    </button>
+                  )}
+
+                  {onOpenMcpHub && (
+                    <button
+                      type="button"
+                      onClick={onOpenMcpHub}
+                      className="h-8 px-2.5 rounded-md bg-[#131926] border border-[#232D42] hover:border-emerald-400 text-xs text-emerald-300"
+                    >
+                      Open MCP Hub
+                    </button>
+                  )}
                 </div>
               </div>
               <div className="grid grid-cols-2 gap-3">
                 <div className="space-y-1">
-                  <label className="text-xs font-medium text-slate-300">Server ID</label>
+                  <label className="text-xs font-medium text-slate-300">Server Alias ID</label>
                   <input
                     value={String(cfg.serverId || '')}
                     onChange={(e) => setConfigField('serverId', e.target.value)}
+                    placeholder={`mcp_${workflow.id}`}
                     className="w-full h-9 px-2.5 rounded-md bg-[#0B0F17] border border-[#232D42] text-xs font-mono text-[#E6EDF7]"
                   />
                 </div>
@@ -1925,15 +2101,67 @@ export function NodeInspectorDrawer({
               )}
 
               <div className="space-y-2">
-                {((cfg.discoveredTools as McpToolInfo[]) || []).map((t) => (
-                  <div key={t.name} className="p-2.5 rounded-md bg-[#0B0F17] border border-[#232D42] space-y-1">
-                    <div className="text-xs font-mono font-semibold text-emerald-300">{t.name}</div>
-                    <div className="text-[11px] text-slate-400">{t.description}</div>
-                    <pre className="text-[10px] font-mono text-slate-500 overflow-x-auto">
-                      {JSON.stringify(t.inputSchema, null, 2)}
+                {(() => {
+                  const discovered = (cfg.discoveredTools as McpToolInfo[]) || [];
+                  const selectedArr = Array.isArray(cfg.selectedTools) ? (cfg.selectedTools as string[]) : [];
+                  const toggleTool = (toolName: string) => {
+                    const allNames = discovered.map((d) => d.name);
+                    const activeSet = new Set(selectedArr.length > 0 ? selectedArr : allNames);
+                    if (activeSet.has(toolName)) {
+                      activeSet.delete(toolName);
+                    } else {
+                      activeSet.add(toolName);
+                    }
+                    const nextArr = Array.from(activeSet);
+                    setConfigField('selectedTools', nextArr.length === allNames.length ? [] : nextArr);
+                  };
+
+                  return discovered.map((t) => {
+                    const isChecked = selectedArr.length === 0 || selectedArr.includes(t.name);
+                    return (
+                      <div key={t.name} className="p-2.5 rounded-md bg-[#0B0F17] border border-[#232D42] space-y-1.5">
+                        <div className="flex items-center justify-between gap-2">
+                          <label className="flex items-center gap-2 cursor-pointer min-w-0">
+                            <input
+                              type="checkbox"
+                              checked={isChecked}
+                              onChange={() => toggleTool(t.name)}
+                              className="accent-[#10B981] w-3.5 h-3.5 shrink-0"
+                            />
+                            <span className="text-xs font-mono font-semibold text-emerald-300 truncate">{t.name}</span>
+                          </label>
+                          <button
+                            type="button"
+                            onClick={() => handleTestMcpToolCall(t.name)}
+                            disabled={testingMcpTool === t.name}
+                            className="h-6 px-2 rounded bg-[#131926] border border-[#232D42] hover:border-emerald-400 text-[10.5px] text-slate-200 inline-flex items-center gap-1 shrink-0"
+                          >
+                            {testingMcpTool === t.name ? (
+                              <Loader2 className="w-2.5 h-2.5 animate-spin" />
+                            ) : (
+                              <Play className="w-2.5 h-2.5 fill-current" />
+                            )}
+                            <span>Test Call</span>
+                          </button>
+                        </div>
+                        <div className="text-[11px] text-slate-400">{t.description}</div>
+                        <pre className="text-[10px] font-mono text-slate-500 overflow-x-auto">
+                          {JSON.stringify(t.inputSchema, null, 2)}
+                        </pre>
+                      </div>
+                    );
+                  });
+                })()}
+
+                {mcpTestResult && (
+                  <div className="p-2.5 rounded-md bg-[#131926] border border-emerald-500/40 space-y-1">
+                    <div className="text-[11px] font-semibold text-emerald-300">Live MCP Tool Call Output</div>
+                    <pre className="text-[10.5px] font-mono text-slate-200 overflow-x-auto max-h-40">
+                      {mcpTestResult}
                     </pre>
                   </div>
-                ))}
+                )}
+
                 {((cfg.discoveredTools as McpToolInfo[]) || []).length === 0 && (
                   <p className="text-xs text-slate-500">
                     Click &quot;Discover Tools&quot; to query the live MCP endpoint (`tools/list`). Use `/api/mcp/demo-tools` to test Kshri Flow&apos;s built-in MCP tool server immediately.

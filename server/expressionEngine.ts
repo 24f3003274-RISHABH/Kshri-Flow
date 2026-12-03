@@ -25,6 +25,30 @@ export interface ExpressionContext {
 const VM_TIMEOUT_MS = 1000;
 
 /**
+ * Blocks common Node.js VM escape patterns before code ever enters the VM context.
+ * Combined with `codeGeneration: { strings: false, wasm: false }` and in-realm JSON hydration,
+ * prevents `process`, `require`, `child_process`, `fs`, and `constructor.constructor` escapes.
+ */
+const FORBIDDEN_SANDBOX_PATTERNS: Array<{ regex: RegExp; reason: string }> = [
+  { regex: /\bprocess\b/, reason: 'Access to "process" is blocked inside the sandbox.' },
+  { regex: /\brequire\s*\(/, reason: 'Calling "require()" is blocked inside the sandbox.' },
+  { regex: /\bchild_process\b/, reason: 'Access to "child_process" is blocked inside the sandbox.' },
+  { regex: /\bimport\s*\(/, reason: 'Dynamic "import()" is blocked inside the sandbox.' },
+  { regex: /\b__proto__\b/, reason: 'Prototype mutation via "__proto__" is blocked inside the sandbox.' },
+  { regex: /\bconstructor\s*\.\s*constructor\b/, reason: 'Constructor escape attempts are blocked inside the sandbox.' },
+  { regex: /\bconstructor\s*\[\s*['"`]constructor['"`]\s*\]/, reason: 'Constructor escape attempts are blocked inside the sandbox.' },
+  { regex: /\bglobalThis\s*\.\s*process\b/, reason: 'Access to "globalThis.process" is blocked inside the sandbox.' },
+];
+
+function assertSandboxSafeCode(source: string): void {
+  for (const rule of FORBIDDEN_SANDBOX_PATTERNS) {
+    if (rule.regex.test(source)) {
+      throw new Error(`Sandbox security violation: ${rule.reason}`);
+    }
+  }
+}
+
+/**
  * Safe, strictly allowlisted non-secret environment variables exposed to `$env`.
  * Never exposes API keys, encryption keys, or database credentials.
  */
@@ -62,7 +86,6 @@ export function resolvePairedAncestorItem(
   const targetItems = ctx.nodeOutputs[targetNodeLabel];
   if (!targetItems || targetItems.length === 0) return undefined;
 
-  // Walk lineage graph backward from parentNodeId using pairedItem chain
   const lineageById = ctx.lineageById;
   if (lineageById && ctx.parentNodeId) {
     const currentItem = ctx.$items[ctx.$itemIndex];
@@ -87,12 +110,20 @@ export function resolvePairedAncestorItem(
     }
   }
 
-  // Fallback: match same item index if available, else item 0
   return targetItems[ctx.$itemIndex] || targetItems[0];
 }
 
-function buildNodeSelectorHelpers(ctx: ExpressionContext) {
-  const $node: Record<
+function buildSerializedNodeMap(ctx: ExpressionContext): Record<
+  string,
+  {
+    json: Record<string, unknown>;
+    binary?: Record<string, { mimeType: string; data: string; fileName?: string }>;
+    pairedItem?: PairedItemRef | PairedItemRef[];
+    item: ExecutionItem;
+    items: ExecutionItem[];
+  }
+> {
+  const map: Record<
     string,
     {
       json: Record<string, unknown>;
@@ -106,7 +137,7 @@ function buildNodeSelectorHelpers(ctx: ExpressionContext) {
   for (const [label, list] of Object.entries(ctx.nodeOutputs || {})) {
     const safeList = clonePlain(list || []);
     const matched = clonePlain(resolvePairedAncestorItem(label, ctx) || safeList[0] || { json: {} });
-    $node[label] = {
+    map[label] = {
       json: matched.json || {},
       binary: matched.binary,
       pairedItem: matched.pairedItem,
@@ -114,61 +145,97 @@ function buildNodeSelectorHelpers(ctx: ExpressionContext) {
       items: safeList,
     };
   }
-
-  const $selector = (nodeLabel: string) => {
-    const entry = $node[nodeLabel];
-    const items = entry?.items || [];
-    const paired = entry?.item || items[0] || { json: {} };
-    return {
-      item: paired,
-      first: () => items[0] || { json: {} },
-      last: () => items[items.length - 1] || { json: {} },
-      all: () => items,
-      itemMatching: (idx: number) => items[idx] || { json: {} },
-      isExecuted: Boolean(entry && items.length > 0),
-    };
-  };
-
-  return { $node, $selector };
+  return map;
 }
 
-function createSafeContext(ctx: ExpressionContext): vm.Context {
-  const safeItems = clonePlain(ctx.$items ?? []);
-  const currentItem = safeItems[ctx.$itemIndex] || { json: clonePlain(ctx.$json ?? {}) };
-  const { $node, $selector } = buildNodeSelectorHelpers(ctx);
+/**
+ * Hydrates all context variables strictly inside the isolated VM realm via JSON.parse
+ * so NO host-realm Object/Function prototypes are ever reachable from user expressions or Code nodes.
+ * `codeGeneration: { strings: false, wasm: false }` prevents `eval` and `new Function` inside the realm.
+ */
+function createIsolatedVmContext(payload: {
+  $json: Record<string, unknown>;
+  $binary: Record<string, unknown>;
+  $items: ExecutionItem[];
+  $itemIndex: number;
+  $nodeMap: Record<string, unknown>;
+  $now: string;
+  $today: string;
+  $env: Record<string, string>;
+  $vars: Record<string, string>;
+  exposeItemsAlias?: boolean;
+}): vm.Context {
+  const vmContext = vm.createContext(Object.create(null), {
+    name: 'kshri-flow-sandbox',
+    codeGeneration: { strings: false, wasm: false },
+  });
 
-  const sandbox = Object.create(null) as Record<string, unknown>;
-  sandbox.$json = clonePlain(ctx.$json ?? currentItem.json ?? {});
-  sandbox.$binary = clonePlain(ctx.$binary ?? currentItem.binary ?? {});
-  sandbox.$itemIndex = ctx.$itemIndex ?? 0;
-  sandbox.$items = safeItems;
-  sandbox.$input = {
-    all: () => safeItems,
-    first: () => safeItems[0] || { json: {} },
-    last: () => safeItems[safeItems.length - 1] || { json: {} },
-    item: currentItem,
-  };
-  sandbox.$node = $node;
-  sandbox.$ = $selector;
-  sandbox.$now = ctx.$now;
-  sandbox.$today = ctx.$today;
-  sandbox.$env = getSafeEnv();
-  sandbox.$vars = clonePlain(ctx.$vars || {});
+  const serialized = JSON.stringify(payload);
+  vmContext.__KSHRI_BOOTSTRAP_JSON__ = serialized;
 
-  // Safe standard built-ins
-  sandbox.JSON = JSON;
-  sandbox.Math = Math;
-  sandbox.Date = Date;
-  sandbox.Number = Number;
-  sandbox.String = String;
-  sandbox.Boolean = Boolean;
-  sandbox.Array = Array;
-  sandbox.Object = Object;
-  sandbox.RegExp = RegExp;
-  sandbox.encodeURIComponent = encodeURIComponent;
-  sandbox.decodeURIComponent = decodeURIComponent;
+  const bootstrapScript = new vm.Script(`
+    (function() {
+      const data = JSON.parse(__KSHRI_BOOTSTRAP_JSON__);
+      delete globalThis.__KSHRI_BOOTSTRAP_JSON__;
 
-  return vm.createContext(sandbox);
+      const items = Array.isArray(data.$items) ? data.$items : [];
+      const currentItem = items[data.$itemIndex] || { json: data.$json || {} };
+      const rawNodeMap = data.$nodeMap || {};
+
+      globalThis.$json = data.$json || currentItem.json || {};
+      globalThis.$binary = data.$binary || currentItem.binary || {};
+      globalThis.$itemIndex = data.$itemIndex || 0;
+      globalThis.$items = items;
+      if (data.exposeItemsAlias) {
+        globalThis.items = items;
+      }
+
+      globalThis.$input = {
+        all: function() { return items; },
+        first: function() { return items[0] || { json: {} }; },
+        last: function() { return items[items.length - 1] || { json: {} }; },
+        item: currentItem,
+      };
+
+      globalThis.$node = new Proxy(rawNodeMap, {
+        get: function(target, prop) {
+          if (typeof prop === 'string' && Object.prototype.hasOwnProperty.call(target, prop)) {
+            return target[prop];
+          }
+          if (typeof prop === 'string') {
+            return { json: {}, item: { json: {} }, items: [] };
+          }
+          return undefined;
+        }
+      });
+
+      globalThis.$ = function(nodeLabel) {
+        const entry = Object.prototype.hasOwnProperty.call(rawNodeMap, nodeLabel) ? rawNodeMap[nodeLabel] : null;
+        const list = entry && Array.isArray(entry.items) ? entry.items : [];
+        const paired = (entry && entry.item) || list[0] || { json: {} };
+        return {
+          item: paired,
+          first: function() { return list[0] || { json: {} }; },
+          last: function() { return list[list.length - 1] || { json: {} }; },
+          all: function() { return list; },
+          itemMatching: function(idx) { return list[idx] || { json: {} }; },
+          isExecuted: Boolean(entry && list.length > 0),
+        };
+      };
+
+      globalThis.$now = data.$now;
+      globalThis.$today = data.$today;
+      globalThis.$env = Object.freeze(data.$env || {});
+      globalThis.$vars = data.$vars || {};
+      globalThis.process = undefined;
+      globalThis.require = undefined;
+      globalThis.module = undefined;
+      globalThis.exports = undefined;
+    })();
+  `);
+
+  bootstrapScript.runInContext(vmContext, { timeout: VM_TIMEOUT_MS });
+  return vmContext;
 }
 
 /**
@@ -177,10 +244,30 @@ function createSafeContext(ctx: ExpressionContext): vm.Context {
 export function evaluateSingleExpression(expr: string, ctx: ExpressionContext): unknown {
   const trimmed = expr.trim();
   if (!trimmed) return '';
+  assertSandboxSafeCode(trimmed);
+
   try {
-    const vmContext = createSafeContext(ctx);
+    const safeItems = clonePlain(ctx.$items ?? []);
+    const currentItem = safeItems[ctx.$itemIndex] || { json: clonePlain(ctx.$json ?? {}) };
+    const vmContext = createIsolatedVmContext({
+      $json: clonePlain(ctx.$json ?? currentItem.json ?? {}),
+      $binary: clonePlain(ctx.$binary ?? currentItem.binary ?? {}),
+      $items: safeItems,
+      $itemIndex: ctx.$itemIndex ?? 0,
+      $nodeMap: buildSerializedNodeMap(ctx),
+      $now: ctx.$now,
+      $today: ctx.$today,
+      $env: getSafeEnv(),
+      $vars: clonePlain(ctx.$vars || {}),
+    });
+
     const script = new vm.Script(`(${trimmed})`);
-    return script.runInContext(vmContext, { timeout: VM_TIMEOUT_MS });
+    const rawResult = script.runInContext(vmContext, { timeout: VM_TIMEOUT_MS });
+    // Deep-clone objects back into host realm cleanly so no VM proxy references leak
+    if (rawResult !== null && typeof rawResult === 'object') {
+      return JSON.parse(JSON.stringify(rawResult));
+    }
+    return rawResult;
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     throw new Error(`Expression error in "{{ ${trimmed} }}": ${msg}`);
@@ -230,7 +317,7 @@ export function resolveExpressionsDeep<T>(value: T, ctx: ExpressionContext): T {
 }
 
 /**
- * Executes user-authored JavaScript inside a sandboxed VM for the `Code (JavaScript)` node
+ * Executes user-authored JavaScript inside a hardened sandboxed VM for the `Code (JavaScript)` node
  * with strict 1000ms timeout, full n8n helper bindings (`items`, `$input`, `$node`, `$()`, `$now`, `$today`, `$env`, `$vars`),
  * and automatic `pairedItem` lineage preservation.
  */
@@ -239,6 +326,8 @@ export function runSandboxedCodeNode(
   items: ExecutionItem[],
   ctxBase: Omit<ExpressionContext, '$json' | '$binary' | '$itemIndex'>
 ): ExecutionItem[] {
+  assertSandboxSafeCode(code);
+
   const safeItems: ExecutionItem[] = clonePlain(items);
   const fullCtx: ExpressionContext = {
     ...ctxBase,
@@ -247,38 +336,24 @@ export function runSandboxedCodeNode(
     $items: safeItems,
     $itemIndex: 0,
   };
-  const { $node, $selector } = buildNodeSelectorHelpers(fullCtx);
 
-  const sandbox = Object.create(null) as Record<string, unknown>;
-  sandbox.items = safeItems;
-  sandbox.$input = {
-    all: () => safeItems,
-    first: () => safeItems[0] || { json: {} },
-    last: () => safeItems[safeItems.length - 1] || { json: {} },
-    item: safeItems[0] || { json: {} },
-  };
-  sandbox.$node = $node;
-  sandbox.$ = $selector;
-  sandbox.$now = ctxBase.$now;
-  sandbox.$today = ctxBase.$today;
-  sandbox.$env = getSafeEnv();
-  sandbox.$vars = clonePlain(ctxBase.$vars || {});
-  sandbox.JSON = JSON;
-  sandbox.Math = Math;
-  sandbox.Date = Date;
-  sandbox.Number = Number;
-  sandbox.String = String;
-  sandbox.Boolean = Boolean;
-  sandbox.Array = Array;
-  sandbox.Object = Object;
-  sandbox.RegExp = RegExp;
-  sandbox.Map = Map;
-  sandbox.Set = Set;
+  const vmContext = createIsolatedVmContext({
+    $json: safeItems[0]?.json || {},
+    $binary: safeItems[0]?.binary || {},
+    $items: safeItems,
+    $itemIndex: 0,
+    $nodeMap: buildSerializedNodeMap(fullCtx),
+    $now: ctxBase.$now,
+    $today: ctxBase.$today,
+    $env: getSafeEnv(),
+    $vars: clonePlain(ctxBase.$vars || {}),
+    exposeItemsAlias: true,
+  });
 
-  const vmContext = vm.createContext(sandbox);
   const wrapped = `(function() {\n${code}\n})()`;
   const script = new vm.Script(wrapped);
-  const result = script.runInContext(vmContext, { timeout: VM_TIMEOUT_MS });
+  const rawResult = script.runInContext(vmContext, { timeout: VM_TIMEOUT_MS });
+  const result = rawResult !== undefined ? JSON.parse(JSON.stringify(rawResult)) : undefined;
 
   const normalizeEntry = (entry: unknown, idx: number, totalOut: number): ExecutionItem => {
     const defaultPaired: PairedItemRef | PairedItemRef[] =

@@ -37,18 +37,81 @@ function pruneExpiredStates(): void {
   }
 }
 
+const PLACEHOLDER_ENV_VALUES = new Set([
+  '',
+  'not_configured',
+  'not-configured',
+  'unconfigured',
+  'none',
+  'null',
+  'undefined',
+  'my_app_url',
+  'my_gemini_api_key',
+  'changeme',
+  'your_client_id',
+  'your_client_secret',
+]);
+
+/**
+ * Checks whether an optional environment variable is actually configured
+ * (treats empty strings, `"not_configured"`, and placeholder strings as unset).
+ */
+export function isConfiguredEnv(value?: string | null): boolean {
+  if (!value) return false;
+  const normalized = value.trim().toLowerCase();
+  if (!normalized || PLACEHOLDER_ENV_VALUES.has(normalized)) return false;
+  if (normalized.startsWith('replace_with_') || normalized.startsWith('your_')) return false;
+  return true;
+}
+
+function isLocalhostBaseUrl(url: string): boolean {
+  const normalized = url.trim().toLowerCase().replace(/\/+$/, '');
+  return (
+    normalized === 'http://localhost:3000' ||
+    normalized === 'http://127.0.0.1:3000' ||
+    normalized === 'https://localhost:3000'
+  );
+}
+
+/**
+ * Dynamically derives the active public base URL from incoming request headers
+ * (`x-forwarded-proto` / `req.protocol` + `x-forwarded-host` / `host`) whenever
+ * `APP_BASE_URL` / `APP_URL` is missing, `"not_configured"`, or `http://localhost:3000`.
+ */
+export function resolveBaseUrl(reqOrigin?: string): string {
+  const configuredBase = [process.env.APP_BASE_URL, process.env.APP_URL]
+    .map((v) => v?.trim() || '')
+    .find((v) => isConfiguredEnv(v) && !isLocalhostBaseUrl(v));
+
+  if (configuredBase) {
+    return configuredBase.replace(/\/+$/, '');
+  }
+  if (reqOrigin && isConfiguredEnv(reqOrigin)) {
+    return reqOrigin.trim().replace(/\/+$/, '');
+  }
+  const fallback = (process.env.APP_BASE_URL || process.env.APP_URL || '').trim();
+  if (isConfiguredEnv(fallback)) {
+    return fallback.replace(/\/+$/, '');
+  }
+  return `http://localhost:${Number(process.env.PORT) || 3000}`;
+}
+
 export function getGoogleOAuthCallbackUrl(reqOrigin?: string): string {
-  const base = (process.env.APP_URL || reqOrigin || 'http://localhost:3000').replace(/\/+$/, '');
+  const base = resolveBaseUrl(reqOrigin);
   return `${base}/api/oauth/google/callback`;
 }
 
 export function isCustomGoogleOAuthConfigured(): boolean {
-  return Boolean(process.env.GOOGLE_OAUTH_CLIENT_ID?.trim() && process.env.GOOGLE_OAUTH_CLIENT_SECRET?.trim());
+  const clientId = (process.env.GOOGLE_CLIENT_ID || process.env.GOOGLE_OAUTH_CLIENT_ID)?.trim();
+  const clientSecret = (process.env.GOOGLE_CLIENT_SECRET || process.env.GOOGLE_OAUTH_CLIENT_SECRET)?.trim();
+  return isConfiguredEnv(clientId) && isConfiguredEnv(clientSecret);
 }
 
 function createBaseOAuth2Client(redirectUri?: string): OAuth2Client {
-  const clientId = process.env.GOOGLE_OAUTH_CLIENT_ID?.trim() || undefined;
-  const clientSecret = process.env.GOOGLE_OAUTH_CLIENT_SECRET?.trim() || undefined;
+  const rawId = (process.env.GOOGLE_CLIENT_ID || process.env.GOOGLE_OAUTH_CLIENT_ID)?.trim();
+  const rawSecret = (process.env.GOOGLE_CLIENT_SECRET || process.env.GOOGLE_OAUTH_CLIENT_SECRET)?.trim();
+  const clientId = isConfiguredEnv(rawId) ? rawId : undefined;
+  const clientSecret = isConfiguredEnv(rawSecret) ? rawSecret : undefined;
   return new google.auth.OAuth2(clientId, clientSecret, redirectUri);
 }
 

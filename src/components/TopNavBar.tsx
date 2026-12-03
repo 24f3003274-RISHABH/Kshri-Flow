@@ -1,6 +1,8 @@
 import { useRef, useState } from 'react';
 import {
+  Check,
   ChevronDown,
+  CreditCard,
   Download,
   History,
   KeyRound,
@@ -14,7 +16,7 @@ import {
   User as UserIcon,
 } from 'lucide-react';
 import type { User } from 'firebase/auth';
-import type { WorkflowGraph } from '../shared/types';
+import type { WorkflowGraph, WorkspaceUsageRecord } from '../shared/types';
 
 interface TopNavBarProps {
   workflows: WorkflowGraph[];
@@ -29,7 +31,9 @@ interface TopNavBarProps {
   onOpenVault: () => void;
   onOpenHistory: () => void;
   onOpenMcpHub: () => void;
+  onOpenBilling: () => void;
   onExportJson: () => void;
+  onExportN8nJson: () => void;
   onImportJson: (jsonText: string) => void;
   user: User | null;
   hasWorkspaceToken: boolean;
@@ -37,6 +41,8 @@ interface TopNavBarProps {
   onSignOut: () => void;
   credentialCount: number;
   executionCount: number;
+  workspaceUsage: WorkspaceUsageRecord | null;
+  saveStatus?: 'saved' | 'saving';
 }
 
 export function TopNavBar({
@@ -52,7 +58,9 @@ export function TopNavBar({
   onOpenVault,
   onOpenHistory,
   onOpenMcpHub,
+  onOpenBilling,
   onExportJson,
+  onExportN8nJson,
   onImportJson,
   user,
   hasWorkspaceToken,
@@ -60,8 +68,11 @@ export function TopNavBar({
   onSignOut,
   credentialCount,
   executionCount,
+  workspaceUsage,
+  saveStatus = 'saved',
 }: TopNavBarProps) {
   const [switcherOpen, setSwitcherOpen] = useState(false);
+  const [exportOpen, setExportOpen] = useState(false);
   const [editingName, setEditingName] = useState(false);
   const [draftName, setDraftName] = useState(activeWorkflow.name);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -205,6 +216,24 @@ export function TopNavBar({
           </span>
           <span>{activeWorkflow.active ? 'Active' : 'Inactive'}</span>
         </button>
+
+        {/* Subtle Auto-Save Status Indicator */}
+        <span
+          className="hidden xl:inline-flex items-center gap-1 text-[11px] font-mono text-slate-400 whitespace-nowrap shrink-0"
+          title="Auto-saved to workspace (Ctrl/Cmd + S to save immediately)"
+        >
+          {saveStatus === 'saving' ? (
+            <>
+              <Loader2 className="w-3 h-3 animate-spin text-[#00E5FF]" />
+              <span>Saving...</span>
+            </>
+          ) : (
+            <>
+              <Check className="w-3 h-3 text-emerald-400" />
+              <span>Saved</span>
+            </>
+          )}
+        </span>
       </div>
 
       {/* Center Navigation Links: Studio Utilities */}
@@ -235,19 +264,47 @@ export function TopNavBar({
           <span>MCP Hub</span>
         </button>
 
-        <button
-          onClick={onExportJson}
-          className="inline-flex items-center gap-1.5 hover:text-[#00E5FF] transition-colors whitespace-nowrap shrink-0"
-          title="Export workflow JSON"
-        >
-          <Download className="w-3.5 h-3.5 text-slate-400" />
-          <span>Export</span>
-        </button>
+        <div className="relative">
+          <button
+            onClick={() => setExportOpen((o) => !o)}
+            className="inline-flex items-center gap-1 hover:text-[#00E5FF] transition-colors whitespace-nowrap shrink-0"
+            title="Export workflow JSON (Kshri Flow or n8n compatible)"
+          >
+            <Download className="w-3.5 h-3.5 text-slate-400" />
+            <span>Export</span>
+            <ChevronDown className="w-3 h-3 text-slate-500" />
+          </button>
+          {exportOpen && (
+            <>
+              <div className="fixed inset-0 z-40" onClick={() => setExportOpen(false)} />
+              <div className="absolute right-0 top-7 w-48 bg-[#131926] border border-[#232D42] rounded-lg shadow-2xl z-50 overflow-hidden py-1">
+                <button
+                  onClick={() => {
+                    setExportOpen(false);
+                    onExportJson();
+                  }}
+                  className="w-full px-3 py-2 text-left text-xs text-slate-200 hover:bg-[#1A2438] hover:text-[#00E5FF] transition-colors"
+                >
+                  Kshri Flow JSON (.json)
+                </button>
+                <button
+                  onClick={() => {
+                    setExportOpen(false);
+                    onExportN8nJson();
+                  }}
+                  className="w-full px-3 py-2 text-left text-xs text-slate-200 hover:bg-[#1A2438] hover:text-[#00E5FF] transition-colors"
+                >
+                  n8n-Compatible JSON
+                </button>
+              </div>
+            </>
+          )}
+        </div>
 
         <button
           onClick={() => fileInputRef.current?.click()}
           className="inline-flex items-center gap-1.5 hover:text-[#00E5FF] transition-colors whitespace-nowrap shrink-0"
-          title="Import workflow JSON"
+          title="Import Kshri Flow or n8n workflow JSON"
         >
           <Upload className="w-3.5 h-3.5 text-slate-400" />
           <span>Import</span>
@@ -264,6 +321,22 @@ export function TopNavBar({
             e.target.value = '';
           }}
         />
+
+        <button
+          onClick={onOpenBilling}
+          className="inline-flex items-center gap-1.5 hover:text-[#00E5FF] transition-colors whitespace-nowrap shrink-0"
+          title="Workspace plan & monthly execution quotas"
+        >
+          <CreditCard className="w-3.5 h-3.5 text-slate-400" />
+          <span className="uppercase text-[11px] font-mono text-[#00E5FF]">
+            {workspaceUsage?.plan || 'free'}
+          </span>
+          {workspaceUsage && (
+            <span className="font-mono tabular-nums text-[11px] text-slate-500">
+              {workspaceUsage.executionsThisMonth}/{workspaceUsage.limits.maxExecutionsPerMonth}
+            </span>
+          )}
+        </button>
       </nav>
 
       {/* Right Zone: Execute Primary CTA + Account / Google Workspace */}

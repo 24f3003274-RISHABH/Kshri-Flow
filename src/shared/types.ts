@@ -215,3 +215,36 @@ export interface WorkflowTemplate {
   nodes: WorkflowNode[];
   edges: WorkflowEdge[];
 }
+
+export type PlanTier = 'free' | 'pro' | 'enterprise';
+
+export interface PlanQuotaConfig {
+  id: PlanTier;
+  name: string;
+  tagline: string;
+  priceMonthlyUsd: number;
+  priceMonthlyInr: number;
+  maxExecutionsPerMonth: number;
+  maxActiveWorkflows: number;
+  maxMcpEndpoints: number;
+  webhookRateLimitPerMin: number;
+  highlights: string[];
+}
+
+export interface WorkspaceUsageRecord {
+  ownerId: string;
+  plan: PlanTier;
+  billingPeriod: string; // YYYY-MM
+  executionsThisMonth: number;
+  activeWorkflowCount: number;
+  mcpEndpointCount: number;
+  limits: {
+    maxExecutionsPerMonth: number;
+    maxActiveWorkflows: number;
+    maxMcpEndpoints: number;
+  };
+  stripeCustomerId?: string;
+  razorpaySubscriptionId?: string;
+  updatedAt: string;
+}
+

@@ -25,6 +25,22 @@
           "type": "string",
           "maxLength": 512
         },
+        "plan": {
+          "type": "string",
+          "enum": ["free", "pro", "enterprise"],
+          "description": "Current SaaS subscription tier for workspace quotas."
+        },
+        "executionsThisMonth": {
+          "type": "integer",
+          "description": "Count of workflow executions consumed in the current YYYY-MM billing cycle."
+        },
+        "billingPeriod": {
+          "type": "string",
+          "minLength": 7,
+          "maxLength": 7,
+          "pattern": "^[0-9]{4}-[0-9]{2}$",
+          "description": "Active monthly billing cycle in YYYY-MM format."
+        },
         "createdAt": {
           "type": "string",
           "format": "date-time"

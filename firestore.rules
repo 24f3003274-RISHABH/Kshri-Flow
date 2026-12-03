@@ -96,13 +96,20 @@ service cloud.firestore {
     // -------------------------------------------------------------------------
     function isValidUserProfile(data, userId) {
       return data.keys().hasAll(['uid', 'email', 'displayName', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['uid', 'email', 'displayName', 'photoURL', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly([
+          'uid', 'email', 'displayName', 'photoURL',
+          'plan', 'executionsThisMonth', 'billingPeriod',
+          'createdAt', 'updatedAt'
+        ])
         && isValidId(data.uid)
         && data.uid == userId
         && data.uid == request.auth.uid
         && isValidString(data.email, 3, 256)
         && isValidString(data.displayName, 1, 128)
         && (!('photoURL' in data) || isValidString(data.photoURL, 0, 512))
+        && (!('plan' in data) || data.plan in ['free', 'pro', 'enterprise'])
+        && (!('executionsThisMonth' in data) || (data.executionsThisMonth is int && data.executionsThisMonth >= 0 && data.executionsThisMonth <= 1000000))
+        && (!('billingPeriod' in data) || (isValidString(data.billingPeriod, 7, 7) && data.billingPeriod.matches('^[0-9]{4}-[0-9]{2}$')))
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -235,7 +242,10 @@ service cloud.firestore {
         && incoming().uid == existing().uid
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
-        && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'photoURL', 'email', 'updatedAt']);
+        && (
+          incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'photoURL', 'email', 'updatedAt'])
+          || incoming().diff(existing()).affectedKeys().hasOnly(['plan', 'executionsThisMonth', 'billingPeriod', 'updatedAt'])
+        );
       allow delete: if isValidId(userId) && isVerifiedOwner(userId);
     }
 

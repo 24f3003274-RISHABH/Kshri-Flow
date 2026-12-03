@@ -30,9 +30,11 @@ import firebaseConfig from '../../firebase-applet-config.json';
 import type {
   CredentialRecord,
   McpEndpointRecord,
+  PlanTier,
   WorkflowExecution,
   WorkflowGraph,
 } from '../shared/types';
+import { getCurrentBillingPeriod } from '../shared/plans';
 
 // Exact 1P Google Workspace scopes configured via set_up_oauth
 export const WORKSPACE_SCOPES = [
@@ -222,6 +224,9 @@ async function ensureUserProfileDoc(user: User): Promise<void> {
         email: (user.email || 'user@kshriflow.dev').slice(0, 256),
         displayName: (user.displayName || user.email?.split('@')[0] || 'Kshri Operator').slice(0, 128),
         photoURL: (user.photoURL || '').slice(0, 512),
+        plan: 'free',
+        executionsThisMonth: 0,
+        billingPeriod: getCurrentBillingPeriod(),
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
@@ -235,6 +240,29 @@ async function ensureUserProfileDoc(user: User): Promise<void> {
     }
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export async function updateUserBillingInFirestore(
+  plan: PlanTier,
+  executionsThisMonth: number,
+  billingPeriod: string
+): Promise<void> {
+  if (!auth.currentUser?.emailVerified) return;
+  const uid = sanitizeId(auth.currentUser.uid);
+  const path = `users/${uid}`;
+  const ref = doc(db, 'users', uid);
+  try {
+    const snap = await getDoc(ref);
+    if (!snap.exists()) return;
+    await updateDoc(ref, {
+      plan,
+      executionsThisMonth: Math.max(0, Math.min(Math.floor(executionsThisMonth), 1000000)),
+      billingPeriod: /^[0-9]{4}-[0-9]{2}$/.test(billingPeriod) ? billingPeriod : getCurrentBillingPeriod(),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
   }
 }
 

@@ -141,6 +141,12 @@ class FormsPollerManager {
   private async pollOnce(key: string): Promise<void> {
     const entry = this.pollers.get(key);
     if (!entry || entry.inFlight) return;
+
+    const lockKey = `forms_poll:${key}`;
+    const lockTtlMs = Math.max(10_000, Math.min(entry.info.pollIntervalSeconds * 800, 55_000));
+    const acquired = await store.acquireDistributedLock(lockKey, lockTtlMs);
+    if (!acquired) return;
+
     entry.inFlight = true;
 
     try {
@@ -217,6 +223,7 @@ class FormsPollerManager {
       console.error(`[Kshri Flow FormsPoller] Poll error for ${key}:`, msg);
     } finally {
       entry.inFlight = false;
+      await store.releaseDistributedLock(lockKey).catch(() => {});
     }
   }
 
@@ -227,6 +234,14 @@ class FormsPollerManager {
         this.pollers.delete(key);
       }
     }
+  }
+
+  stopAll(): void {
+    for (const entry of this.pollers.values()) {
+      clearInterval(entry.timer);
+    }
+    this.pollers.clear();
+    this.persistCursors();
   }
 
   listActivePollers(ownerId?: string): ActiveFormPollerInfo[] {

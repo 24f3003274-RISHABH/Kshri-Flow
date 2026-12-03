@@ -20,7 +20,9 @@ import {
   Maximize2,
   MessageSquare,
   Play,
+  Redo2,
   StickyNote,
+  Undo2,
 } from 'lucide-react';
 import type {
   NodeExecutionLog,
@@ -51,6 +53,10 @@ interface WorkflowCanvasProps {
   onOpenChatPreview: () => void;
   onRunDemoTest: () => void;
   isExecuting: boolean;
+  canUndo?: boolean;
+  canRedo?: boolean;
+  onUndo?: () => void;
+  onRedo?: () => void;
 }
 
 const NODE_TYPES = {
@@ -79,6 +85,10 @@ function InnerCanvas({
   onOpenChatPreview,
   onRunDemoTest,
   isExecuting,
+  canUndo = false,
+  canRedo = false,
+  onUndo,
+  onRedo,
 }: WorkflowCanvasProps) {
   const wrapperRef = useRef<HTMLDivElement>(null);
   const { screenToFlowPosition, fitView } = useReactFlow();
@@ -244,6 +254,30 @@ function InnerCanvas({
         </button>
 
         <div className="w-px h-4 bg-[#232D42] mx-0.5" />
+
+        {onUndo && onRedo && (
+          <>
+            <button
+              onClick={onUndo}
+              disabled={!canUndo}
+              className="p-1.5 rounded-md text-slate-300 hover:text-[#00E5FF] hover:bg-[#1A2336] disabled:opacity-35 disabled:hover:bg-transparent disabled:hover:text-slate-300 transition-colors"
+              title="Undo (Ctrl/Cmd + Z)"
+              aria-label="Undo"
+            >
+              <Undo2 className="w-3.5 h-3.5" />
+            </button>
+            <button
+              onClick={onRedo}
+              disabled={!canRedo}
+              className="p-1.5 rounded-md text-slate-300 hover:text-[#00E5FF] hover:bg-[#1A2336] disabled:opacity-35 disabled:hover:bg-transparent disabled:hover:text-slate-300 transition-colors"
+              title="Redo (Ctrl/Cmd + Shift + Z)"
+              aria-label="Redo"
+            >
+              <Redo2 className="w-3.5 h-3.5" />
+            </button>
+            <div className="w-px h-4 bg-[#232D42] mx-0.5" />
+          </>
+        )}
 
         <button
           onClick={() => {
